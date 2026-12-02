@@ -20,6 +20,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  mr7450-thermal:
+    name: MR7450 offline thermal checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the public fixture, log formats and synthetic calibration
+        run: python3 -B -W error -m unittest discover -s research/mr7450 -v
+      - name: Summarize the public fixture
+        run: python3 -B -W error research/mr7450/fixture_report.py > "$RUNNER_TEMP/mr7450-thermal-evidence.json"
+      - name: Archive the offline result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mr7450-thermal-evidence
+          path: ${{ runner.temp }}/mr7450-thermal-evidence.json
+          if-no-files-found: error
+
   gates:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
