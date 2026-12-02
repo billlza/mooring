@@ -4,10 +4,29 @@ import hashlib
 import json
 import unittest
 
-from fixture_report import FIRMWARE, FIXTURE, summarize
+from fixture_report import FIRMWARE, FIXTURE, publication_report, summarize
 
 
 class FixtureReportTest(unittest.TestCase):
+    def test_field_attachment_contains_only_published_counts_and_build_metadata(self):
+        field = publication_report()["reported_local_aggregates"].copy()
+        self.assertEqual(field.pop("as_of_utc"), "2026-12-02T02:10:00Z")
+        self.assertEqual(field.pop("model"), "MR7450-100EUS")
+        self.assertEqual(field.pop("firmware"), FIRMWARE)
+        self.assertEqual(field.pop("pri"), "01.15")
+        self.assertIs(field.pop("retail_ota_obtained"), False)
+        self.assertEqual(set(field), {
+            "vendor_catalog_pdf_files", "same_build_status_snapshots",
+            "snapshots_with_no_advertised_update_and_zero_download_bytes",
+            "unique_device_battery_pairs", "scheduled_pairs_in_15_minute_capture",
+            "independent_cpu_reference_pairs", "independent_cellular_pa_reference_pairs",
+        })
+        for value in field.values():
+            self.assertIs(type(value), int)
+            self.assertGreaterEqual(value, 0)
+        self.assertLessEqual(field["snapshots_with_no_advertised_update_and_zero_download_bytes"],
+                             field["same_build_status_snapshots"])
+
     def test_published_fixture_and_accuracy_scope(self):
         raw = FIXTURE.read_bytes()
         report = summarize(raw)

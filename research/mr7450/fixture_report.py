@@ -55,5 +55,15 @@ def summarize(raw):
     }
 
 
+def publication_report():
+    report = summarize(FIXTURE.read_bytes())
+    field_file = Path(__file__).with_name("field-summary-2026-12-02.json")
+    field_summary = json.loads(field_file.read_bytes())
+    if field_summary["firmware"] != report["firmware"]:
+        raise ValueError("field summary and public fixture identify different builds")
+    report["reported_local_aggregates"] = field_summary
+    return report
+
+
 if __name__ == "__main__":
-    print(json.dumps(summarize(FIXTURE.read_bytes()), indent=2, allow_nan=False))
+    print(json.dumps(publication_report(), indent=2, allow_nan=False))

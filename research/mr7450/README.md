@@ -7,6 +7,14 @@ Its JSON artifact identifies the fixture by firmware version and SHA-256. It
 records the two status temperature field names and the update state reported
 in that snapshot. [Public router fixture](../../contract/router-fixtures/mr7450-ntgx75-10.04.43.01.json)
 
+The artifact also carries the dated field findings under
+`reported_local_aggregates`. The local review on 2 December 2026 covered 79
+same-build status snapshots and 669 device/battery pairs. It found zero pairs
+with an independent CPU or cellular PA reference and did not obtain a signed
+retail OTA. Those counts were collected on the owner's Mac. CI checks their
+published schema and includes the aggregate record for comparison.
+[Field summary](field-summary-2026-12-02.json)
+
 Run the same checks from the repository root with Python 3.
 
 ```sh

@@ -1,0 +1,14 @@
+{
+  "as_of_utc": "2026-12-02T02:10:00Z",
+  "model": "MR7450-100EUS",
+  "firmware": "NTGX75_10.04.43.01",
+  "pri": "01.15",
+  "vendor_catalog_pdf_files": 15,
+  "same_build_status_snapshots": 79,
+  "snapshots_with_no_advertised_update_and_zero_download_bytes": 79,
+  "unique_device_battery_pairs": 669,
+  "scheduled_pairs_in_15_minute_capture": 31,
+  "independent_cpu_reference_pairs": 0,
+  "independent_cellular_pa_reference_pairs": 0,
+  "retail_ota_obtained": false
+}
