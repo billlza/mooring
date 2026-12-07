@@ -4,7 +4,8 @@
 //! against the fixture deployment and scripted node sessions: the window,
 //! the policy step's suspensions and resumes, the cap that holds a resume
 //! back, a clock that stepped back, the 13-month removal's boundary, a
-//! node that cannot be reached, and the log that names no user.
+//! node that cannot be reached, and the log that names no user. The
+//! hourly firings outside the window are `apply_hourly`'s.
 
 use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
@@ -32,9 +33,9 @@ use crate::daemon::deployed::ENGINES_DIRECTORY;
 use crate::error::EXIT_LOCAL;
 use crate::node::NodeError;
 
-const FIRST: &str = "fxuseraaab";
-const SECOND: &str = "fxuseraaac";
-const THIRD: &str = "fxuseraaad";
+pub(super) const FIRST: &str = "fxuseraaab";
+pub(super) const SECOND: &str = "fxuseraaac";
+pub(super) const THIRD: &str = "fxuseraaad";
 
 fn id(text: &str) -> UserId {
     UserId::parse(text).unwrap()
@@ -44,7 +45,7 @@ fn node(text: &str) -> NodeId {
     NodeId::parse(text).unwrap()
 }
 
-fn at(secs: u64) -> UnixTime {
+pub(super) fn at(secs: u64) -> UnixTime {
     UnixTime::from_secs(secs)
 }
 
@@ -62,7 +63,7 @@ fn unapplied(edit: impl FnOnce(&mut DeploymentParts)) -> Deployment {
 }
 
 /// `user` in `parts`.
-fn user<'p>(parts: &'p mut DeploymentParts, user: &str) -> &'p mut User {
+pub(super) fn user<'p>(parts: &'p mut DeploymentParts, user: &str) -> &'p mut User {
     parts
         .users
         .iter_mut()
@@ -82,7 +83,7 @@ fn revoke(parts: &mut DeploymentParts, text: &str, since: UnixTime) {
 /// in the support directory, where the job takes them from, and the spare
 /// users ready ([`with_ready_spares`]), so that the step that tops them up
 /// has nothing to do.
-fn job(deployment: Deployment) -> Harness {
+pub(super) fn job(deployment: Deployment) -> Harness {
     job_as_is(with_ready_spares(deployment))
 }
 
@@ -138,11 +139,11 @@ fn with_ready_spares(deployment: Deployment) -> Deployment {
     Deployment::try_from(parts).unwrap()
 }
 
-fn deployment(harness: &Harness) -> Deployment {
+pub(super) fn deployment(harness: &Harness) -> Deployment {
     store(harness).load().unwrap().deployment
 }
 
-fn status(harness: &Harness, text: &str) -> UserStatus {
+pub(super) fn status(harness: &Harness, text: &str) -> UserStatus {
     deployment(harness).users()[&id(text)].status
 }
 
@@ -154,12 +155,12 @@ fn log_path(harness: &Harness) -> PathBuf {
         .join("apply.log")
 }
 
-fn log(harness: &Harness) -> String {
+pub(super) fn log(harness: &Harness) -> String {
     fs::read_to_string(log_path(harness)).unwrap()
 }
 
 /// The node's `Hello` fails as ssh does when the node cannot be reached.
-fn unreachable(harness: &Harness) {
+pub(super) fn unreachable(harness: &Harness) {
     harness.nodes.expect(
         Expected::Request {
             identity: "ops_ed25519",
@@ -173,13 +174,16 @@ fn unreachable(harness: &Harness) {
     );
 }
 
-/// A firing outside 19:15 to 19:45 UTC, as launchd delivers one late after
-/// a sleep, does nothing: no state change, no node asked, no log; the
-/// window's edges are 19:15:00 in and 19:45:00 out.
+/// A firing outside 19:15 to 19:45 UTC that finds no suspension at expiry
+/// lifted by a payment does nothing: no state change, no node asked, no
+/// log, no lock; an active user whose expiry has passed is suspended only
+/// by the night's run, and an unpaid user stays suspended. The window's
+/// edges are 19:15:00 in and 19:45:00 out.
 #[test]
 fn a_firing_outside_the_window_does_nothing() {
     let mut harness = job(fixture(|parts| {
         user(parts, FIRST).policy.expires_at = Some(at(NOW - 86_400));
+        added_unpaid(parts, SECOND, at(NOW - 86_400));
         parts.config_generation = ConfigGeneration::new(2).unwrap();
     }));
     let before = state_bytes(&harness);
@@ -194,13 +198,13 @@ fn a_firing_outside_the_window_does_nothing() {
         assert_eq!(
             outcome.stdout,
             format!(
-                "apply: 2026-10-13 {clock} UTC is outside the apply window (19:15 to 19:45 UTC); nothing done\n"
+                "apply: 2026-10-13 {clock} UTC is outside the apply window (19:15 to 19:45 UTC), and no payment has lifted a suspension at expiry; nothing done\n"
             )
         );
         let outcome = harness.run(&["apply", "--pending", "--json"]);
         assert_eq!(
             outcome.stdout,
-            format!("{{\"version\":2,\"at\":{now},\"ran\":false}}\n")
+            format!("{{\"version\":3,\"at\":{now},\"ran\":false}}\n")
         );
     }
     assert_eq!(state_bytes(&harness), before);
@@ -376,7 +380,7 @@ fn a_clock_that_stepped_back_carries_out_nothing_but_node_applies() {
     assert_eq!(
         lines.next().unwrap(),
         format!(
-            "policy step not carried out: a suspension for quota is dated after now: the clock stepped back, or a record is wrong: user {SECOND} was suspended for quota at @1792005600, after now (@1791919200)"
+            "policy step not carried out: a suspension is dated after now: the clock stepped back, or a record is wrong: user {SECOND} was suspended for quota at @1792005600, after now (@1791919200)"
         )
     );
     assert_eq!(
@@ -389,10 +393,45 @@ fn a_clock_that_stepped_back_carries_out_nothing_but_node_applies() {
     assert_eq!(harness.nodes.seen.borrow().len(), 2);
     let log = log(&harness);
     assert!(
-        log.contains("mooringctl apply: policy step not carried out: a suspension for quota is dated after now"),
+        log.contains(
+            "mooringctl apply: policy step not carried out: a suspension is dated after now"
+        ),
         "{log}"
     );
     assert!(!log.contains("fxuser"), "{log}");
+}
+
+/// An unpaid account stays suspended when either scheduled run sees a
+/// clock earlier than the account's creation. Once the clock catches up,
+/// the hourly job may skip normally while the ledger is still empty.
+#[test]
+fn an_unpaid_account_stays_suspended_across_a_clock_correction() {
+    let added = NOW + 3601;
+    let mut harness = job(unapplied(|parts| {
+        added_unpaid(parts, FIRST, at(added));
+        revoke(parts, THIRD, at(NOW - 500 * 86_400));
+    }));
+    let before = state_bytes(&harness);
+    for (when, form, removals) in [
+        (NOW + 3600, "expiry_resumes", Value::Null),
+        (NOW, "full", Value::from("skipped")),
+    ] {
+        harness.now.set(when);
+        let outcome = harness.run(&["apply", "--pending", "--json"]);
+        assert_eq!(outcome.code, EXIT_LOCAL, "{}", outcome.stdout);
+        let report: Value = serde_json::from_str(&outcome.stdout).unwrap();
+        assert_eq!(report["form"], form);
+        assert_eq!(report["policy"]["refused"]["kind"], "clock_stepped_back");
+        assert_eq!(report["removals"], removals);
+        assert_eq!(state_bytes(&harness), before);
+        assert!(harness.nodes.seen.borrow().is_empty());
+    }
+    harness.now.set(added);
+    let outcome = harness.run(&["apply", "--pending", "--json"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let report: Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(report["ran"], false);
+    assert_eq!(state_bytes(&harness), before);
 }
 
 /// A user revoked 13 calendar months ago to the second is removed, its id
@@ -532,6 +571,17 @@ fn only_a_lapsed_suspension_at_expiry_is_resumed_once_paid() {
     );
 }
 
+/// `text` as `user add --unpaid` added it at `since`: suspended at expiry,
+/// its expiry the time it was added.
+pub(super) fn added_unpaid(parts: &mut DeploymentParts, text: &str, since: UnixTime) {
+    let found = user(parts, text);
+    found.policy.expires_at = Some(since);
+    found.status = UserStatus::Suspended {
+        reason: SuspendReason::Expired,
+        since,
+    };
+}
+
 /// A paid month refunded in full counts until the time the portal recorded
 /// the refund (design §9.6): the user's paid time ends there, and the job,
 /// reading what the user may use as it always does, suspends them at
@@ -592,9 +642,10 @@ fn the_json_outcome_names_each_part() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 2,
+            "version": 3,
             "at": NOW,
             "ran": true,
+            "form": "full",
             "policy": {"carried_out": {
                 "suspended": [{"user": FIRST, "reason": "expired"}],
                 "resumed": [],
@@ -738,6 +789,145 @@ fn apply_takes_exactly_one_form() {
         assert!(crate::cli::Cli::try_parse_from(args).is_err(), "{args:?}");
     }
     assert!(crate::cli::Cli::try_parse_from(["mooringctl", "apply", "--now", "--json"]).is_ok());
+}
+
+/// A node whose apply fails on a user's secret is reported naming no
+/// user, in the report and the log alike: the secret's reference names the
+/// user, and the line puts `<user>` in its place (§15.7). Each node's apply
+/// reads every secret the deployment requires, so both nodes behind fail
+/// so, and neither is asked anything.
+#[test]
+fn a_node_failing_on_a_users_secret_is_reported_naming_no_user() {
+    use mooring_model::secret::SecretRef;
+    use mooring_store::SecretStore;
+
+    let mut harness = job(fixture(|parts| {
+        parts.config_generation = ConfigGeneration::new(2).unwrap();
+    }));
+    harness
+        .secrets
+        .delete(&SecretRef::UserVlessUuid(id(FIRST), node("lon1")))
+        .unwrap();
+    let outcome = harness.run(&["apply", "--now"]);
+    assert_eq!(outcome.code, EXIT_LOCAL, "{}", outcome.stderr);
+    let failed = "apply failed: reading the deployment's secrets from the keychain failed: \
+                  secret user/<user>/lon1/vless-uuid is missing";
+    assert!(
+        outcome
+            .stdout
+            .starts_with(&format!("ams1: {failed}\nlon1: {failed}\n")),
+        "{}",
+        outcome.stdout
+    );
+    let log = log(&harness);
+    for name in ["ams1", "lon1"] {
+        let line = format!("mooringctl apply: {name}: {failed}\n");
+        assert!(log.contains(&line), "{log}");
+    }
+    assert!(!outcome.stdout.contains("fxuser"), "{}", outcome.stdout);
+    assert!(!log.contains("fxuser"), "{log}");
+    assert!(harness.nodes.seen.borrow().is_empty());
+}
+
+/// launchd's run reads the keychain as the daemon does
+/// (`daemon::secrets`). While the keychain answers nothing, as a new
+/// build's first reads go unanswered while macOS asks at the Mac's screen,
+/// each node behind fails within the wait and is asked nothing: the first
+/// on its first read, the next at once on that same waiting read, which it
+/// does not make again. The run ends and lets its lock go instead of
+/// waiting for the answer.
+#[test]
+fn launchds_run_fails_the_nodes_whose_secrets_the_keychain_does_not_answer() {
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use mooring_model::secret::SecretRef;
+    use mooring_store::InMemorySecretStore;
+
+    use super::daemon_secrets::{Keychain, SHORT, reader};
+    use crate::apply::When;
+    use crate::daemon::secrets::DaemonSecrets;
+    use crate::error::{CommandError, LocalError};
+
+    let mut harness = job(fixture(|parts| {
+        parts.config_generation = ConfigGeneration::new(2).unwrap();
+    }));
+    let keychain = Arc::new(Keychain::holding_all(std::mem::take(&mut harness.secrets)));
+    let mut store = DaemonSecrets::new(reader(&keychain), InMemorySecretStore::default(), SHORT);
+    let mut report = Vec::new();
+    let result = harness.with_env_on(Some(&mut store), |env| {
+        crate::apply::apply(env, &mut report, When::Pending, false)
+    });
+    keychain.release_all();
+    assert!(
+        matches!(
+            result,
+            Err(CommandError::Local(LocalError::ApplyFailed { failures: 2 }))
+        ),
+        "{result:?}"
+    );
+    let report = String::from_utf8(report).unwrap();
+    assert!(
+        report.ends_with(
+            "apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 of 2 node(s) behind applied; 2 failure(s)\n"
+        ),
+        "{report}"
+    );
+    let log = log(&harness);
+    for name in ["ams1", "lon1"] {
+        let line = format!(
+            "mooringctl apply: {name}: apply failed: reading the deployment's secrets from the \
+             keychain failed: the keychain has not yet answered the read of \
+             node/ams1/reality-private (macOS may be asking at the Mac's screen)\n"
+        );
+        assert!(log.contains(&line), "{log}");
+    }
+    assert!(harness.nodes.seen.borrow().is_empty());
+    // The one read made, once its thread has run.
+    let waited = Instant::now();
+    while keychain.begun().is_empty() && waited.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        keychain.begun(),
+        [SecretRef::NodeRealityPrivate(node("ams1"))]
+    );
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(
+            RunPaths::under(&harness.support_dir())
+                .dir
+                .join(APPLY_LOCK_FILE),
+        )
+        .unwrap();
+    lock.try_lock().unwrap();
+}
+
+/// A node's failure puts `<user>` for each of the deployment's users its
+/// error names, keeps the rest of the text, and is that text alone in the
+/// JSON outcome.
+#[test]
+fn a_node_failure_names_no_user() {
+    use crate::apply::report::{NodeFailure, NodeResult};
+
+    let users = [id(FIRST), id(SECOND)];
+    let failure = NodeFailure::naming_no_user(
+        "secret user/fxuseraaab/lon1/vless-uuid is missing / user/fxuseraaac/ams1/loop-uuid",
+        &users,
+    );
+    let text = "secret user/<user>/lon1/vless-uuid is missing / user/<user>/ams1/loop-uuid";
+    assert_eq!(failure.as_str(), text);
+    assert_eq!(
+        serde_json::to_value(NodeResult::Failed { error: failure }).unwrap(),
+        serde_json::json!({"failed": {"error": text}})
+    );
+    let unreachable = "ssh: connect to the node: Operation timed out";
+    assert_eq!(
+        NodeFailure::naming_no_user(unreachable, &users).as_str(),
+        unreachable
+    );
 }
 
 /// A plan made before the operator changed a user is not carried out over

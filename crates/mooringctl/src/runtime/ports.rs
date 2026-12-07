@@ -16,7 +16,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddrV4;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -25,8 +25,8 @@ use std::time::Instant;
 
 use mooring_agent_proto::{ClearableHold, GateReason, LineRequest, Response, ShutdownReason};
 use mooring_daemon_core::exit::{
-    CallFault, ExitPorts, InChainProbe, InChainTarget, NodeCall, RenderOutcome, Rendered,
-    RenderedProber, StartFault,
+    CallFault, DirectProbe, ExitPorts, InChainProbe, InChainTarget, NodeCall, RenderOutcome,
+    Rendered, RenderedProber, StartFault,
 };
 use mooring_daemon_core::status::{ProbeStage, ProcessEnd};
 use mooring_model::iface::{BsdName, ResolvedInterface, ResolvedInterfaces};
@@ -144,7 +144,9 @@ impl<'e, 'a> DaemonPorts<'e, 'a> {
     /// WireGuard key, and the probe identity's credentials and the first
     /// listener's obfuscation password on it. They are read once per
     /// generation and set of applied nodes; `None` when the Keychain would
-    /// have to ask.
+    /// have to ask, or has not answered within the daemon's wait while it
+    /// asks at the Mac's screen (`daemon::secrets`): a later tick reads
+    /// again and takes the answer.
     fn secrets(&mut self, deployment: &Deployment) -> Result<Option<&SecretSnapshot>, LocalError> {
         let generation = deployment.config_generation();
         let refs: BTreeSet<SecretRef> = deployment
@@ -181,6 +183,7 @@ impl<'e, 'a> DaemonPorts<'e, 'a> {
             {
                 Ok(None)
             }
+            Err(SnapshotReadError::Store(SecretStoreError::Unanswered { .. })) => Ok(None),
             Err(error) => Err(LocalError::ExitSecrets(Box::new(error))),
         }
     }
@@ -329,7 +332,7 @@ impl ExitPorts for DaemonPorts<'_, '_> {
         &mut self,
         via: &ResolvedInterface,
         reflector: SocketAddrV4,
-    ) -> Result<Ipv4Addr, ProbeStage> {
+    ) -> Result<DirectProbe, ProbeStage> {
         (self.env.probe)(via.index, reflector).map_err(|failure| failure.stage)
     }
 

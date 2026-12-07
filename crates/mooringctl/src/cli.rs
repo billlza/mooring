@@ -4,10 +4,11 @@
 //! admin password is read from the terminal or stdin only.
 
 use std::net::Ipv4Addr;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use mooring_daemon_core::payments::PortalOrigin;
+use mooring_daemon_core::payments::{MakeUpReason, PortalOrigin};
 use mooring_export::ExportFormat;
 use mooring_model::dns::DnsName;
 use mooring_model::exit::{FlowCap, Pairing};
@@ -65,6 +66,24 @@ pub(crate) enum Command {
         #[arg(long, requires = "follow")]
         until_parent_exits: bool,
     },
+    /// The event journals the daemon keeps (UTC day files under the support
+    /// directory): the Mac's own (its starts, the exit's phases, the power,
+    /// sleeps and wakes, nodes' agents lost and answering again) and each
+    /// node's as the daemon read it, in the order of their times. The last
+    /// seven days by default.
+    Events {
+        /// The first UTC day (YYYY-MM-DD); six days before --until by
+        /// default.
+        #[arg(long, value_name = "DATE")]
+        since: Option<CalendarDate>,
+        /// The last UTC day (YYYY-MM-DD); today by default.
+        #[arg(long, value_name = "DATE")]
+        until: Option<CalendarDate>,
+        /// Print one JSON line (an event journal document, what Mooring.app
+        /// reads) instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Relay standard input and output over the one-time socket of the
     /// mooringctl that started ssh, which opened the connection to the node
     /// through the M7: management SSH's ProxyCommand.
@@ -84,11 +103,16 @@ pub(crate) enum Command {
     /// hour; it logs to ~/Library/Logs/Mooring/apply.log, by counts.
     #[command(group(clap::ArgGroup::new("when").required(true).args(["pending", "now"])))]
     Apply {
-        /// Run only between 19:15 and 19:45 UTC (03:15 to 03:45 Beijing
-        /// time), as launchd's hourly firing does; outside it, do nothing.
+        /// Run the whole job only between 19:15 and 19:45 UTC (03:15 to
+        /// 03:45 Beijing time), as launchd's hourly firing does; outside
+        /// it, only resume the users a payment has lifted a suspension at
+        /// expiry of, and then apply the nodes behind.
+        /// A keychain read not answered within 3 s fails the node apply
+        /// that needs it, as in the daemon.
         #[arg(long)]
         pending: bool,
-        /// Run at once, whatever the time.
+        /// Run at once, whatever the time. Keychain reads wait for your
+        /// answer at the Mac's screen.
         #[arg(long)]
         now: bool,
         /// Print the outcome as one JSON line instead of a report.
@@ -100,9 +124,10 @@ pub(crate) enum Command {
 /// A user command.
 #[derive(Debug, Subcommand)]
 pub(crate) enum UserCommand {
-    /// Add an active user with fresh credentials on every node that is not
-    /// retiring. The label is asked at the terminal, never taken from an
-    /// argument; it stays on this Mac. Every node then needs `node apply`.
+    /// Add a user, active or (with --unpaid) suspended until paid, with
+    /// fresh credentials on every node that is not retiring. The label is
+    /// asked at the terminal, never taken from an argument; it stays on
+    /// this Mac. Every node then needs `node apply`.
     Add {
         /// The user's CFM line.
         #[arg(long, value_enum, default_value_t = ClientArg::Cfm05)]
@@ -111,6 +136,11 @@ pub(crate) enum UserCommand {
         /// (CFM 0.5 only).
         #[arg(long)]
         mlkem: bool,
+        /// Add the user suspended at expiry, its expiry now: no node serves
+        /// them until their payment is granted, and the apply job resumes
+        /// them within the hour after it. Their file can be exported before.
+        #[arg(long)]
+        unpaid: bool,
     },
     /// Give a user without one a random public alias (xxxx-xxxx), to quote
     /// instead of a name. Every node then needs `node apply`.
@@ -138,6 +168,27 @@ pub(crate) enum UserCommand {
         /// The user's id.
         #[arg(value_name = "USER_ID")]
         user: UserId,
+    },
+    /// Set the user's own quota: the traffic served to the user in one SIM
+    /// billing cycle, both directions, every node, with a warning at 80 %
+    /// of it and a suspension at all of it. It takes the place of the
+    /// automatic quota; while a paid period covers the user, the larger of
+    /// it and the period's quota applies. Nothing is suspended or resumed
+    /// now: the nightly apply job reads the quota, and `apply --now` runs
+    /// that job at once. It needs no node apply.
+    #[command(group(clap::ArgGroup::new("quota").required(true).args(["bytes", "none"])))]
+    SetQuota {
+        /// The user's id.
+        #[arg(value_name = "USER_ID")]
+        user: UserId,
+        /// The quota in GB, a whole number from 1 (1 GB is 1,000,000,000
+        /// bytes).
+        #[arg(long = "gb", value_name = "GB", value_parser = parse_quota_gb)]
+        bytes: Option<NonZeroU64>,
+        /// Remove the user's own quota: a paid period's or the automatic
+        /// one applies, if any, and otherwise the user has no quota.
+        #[arg(long)]
+        none: bool,
     },
     /// Write the user's file for CFM to a new file with mode 0600 (never
     /// overwritten), and deliver it as docs/runbooks/delivery.md says.
@@ -182,8 +233,9 @@ pub(crate) enum UserCommand {
     /// credentials included) or why it is withheld, to a new file with mode
     /// 0600 (never overwritten). Name every user bound to a portal account:
     /// the portal refuses a bundle that leaves one out, and `mooring-portal
-    /// bound-users` on its host prints them as --user arguments. Refused
-    /// until the user agreement covers the portal.
+    /// bound-users` on its host prints them as --user arguments. A user who
+    /// has not accepted revision 2 of the agreement, the first that covers
+    /// the portal, or a later one, is withheld.
     ExportProfiles {
         /// A user bound to a portal account; give one --user per user. Only
         /// the users named are in the bundle.
@@ -193,6 +245,34 @@ pub(crate) enum UserCommand {
         /// iCloud Drive, the Desktop and Documents.
         #[arg(long, value_name = "PATH")]
         out: PathBuf,
+    },
+    /// Give the user service time or traffic without a payment, to make up
+    /// an outage on the operator's side, a mistaken cut or ban, or a refund
+    /// the card can no longer take (the agreement's clauses 1 and 3). The
+    /// daemon records it in the payment ledger: days of service from the
+    /// end of the user's paid time, or from now once that has passed, with
+    /// the quota of their last paid period; or traffic for this billing
+    /// cycle. Only a user who accepted agreement revision 2 or a later one,
+    /// the revisions that provide for make-ups, is given one. It cannot be
+    /// undone, so it asks first; it needs no node apply.
+    #[command(group(clap::ArgGroup::new("gift").required(true).args(["days", "gb"])))]
+    MakeUp {
+        /// The user's id.
+        #[arg(value_name = "USER_ID")]
+        user: UserId,
+        /// Days of service to add.
+        #[arg(long, value_name = "DAYS")]
+        days: Option<NonZeroU32>,
+        /// Traffic to add for this billing cycle, in decimal gigabytes (a
+        /// gigabyte is 10^9 bytes).
+        #[arg(long, value_name = "GB")]
+        gb: Option<NonZeroU32>,
+        /// Why it is given.
+        #[arg(long, value_enum)]
+        reason: ReasonArg,
+        /// Do not ask before recording it.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -237,8 +317,9 @@ pub(crate) enum PortalCommand {
     /// Write the portal snapshot of the users named, for `mooring-portal
     /// import`: their status, usage this billing cycle, quota and expiry,
     /// by user id and without credentials, to a new file with mode 0600
-    /// (never overwritten). Refused until the user agreement covers the
-    /// portal.
+    /// (never overwritten). Refused if a user named has not accepted
+    /// revision 2 of the agreement, the first that covers the portal, or a
+    /// later one.
     Export {
         /// A user to include; give one --user per user. Only the users
         /// named are exported.
@@ -263,6 +344,16 @@ pub(crate) enum OnOff {
 /// The portal's origin, as `PortalOrigin` accepts it.
 fn parse_origin(text: &str) -> Result<PortalOrigin, String> {
     PortalOrigin::parse(text).map_err(|error| error.to_string())
+}
+
+/// The bytes of a quota typed in GB: a whole number of GB from 1, at
+/// 1,000,000,000 bytes each, that fits the 64 bits a quota is kept in.
+fn parse_quota_gb(text: &str) -> Result<NonZeroU64, String> {
+    let gb: NonZeroU64 = text.parse().map_err(|error| format!("{error}"))?;
+    gb.get()
+        .checked_mul(crate::user_quota::BYTES_PER_GB)
+        .and_then(NonZeroU64::new)
+        .ok_or_else(|| format!("{gb} GB is more bytes than a quota can hold"))
 }
 
 /// A CFM line, as typed on the command line.
@@ -297,6 +388,32 @@ impl From<FormatArg> for ExportFormat {
         match format {
             FormatArg::Singbox => Self::SingBoxJson,
             FormatArg::Clash => Self::ClashYaml,
+        }
+    }
+}
+
+/// Why a make-up is given, as typed on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ReasonArg {
+    /// An outage on the operator's side of 8 hours or more (clause 1).
+    Outage,
+    /// A cut that the review found mistaken, however short (clauses 1 and
+    /// 3).
+    MistakenCut,
+    /// In place of a refund that the card that paid can no longer take
+    /// (clause 1).
+    Unrefundable,
+    /// A ban found to be a mistake: the days unused at the ban.
+    MistakenBan,
+}
+
+impl From<ReasonArg> for MakeUpReason {
+    fn from(reason: ReasonArg) -> Self {
+        match reason {
+            ReasonArg::Outage => Self::Outage,
+            ReasonArg::MistakenCut => Self::MistakenCut,
+            ReasonArg::Unrefundable => Self::Unrefundable,
+            ReasonArg::MistakenBan => Self::MistakenBan,
         }
     }
 }

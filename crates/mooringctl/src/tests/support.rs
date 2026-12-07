@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use mooring_agent_proto::{LineRequest, RequestKind, Response, Sha256Hex};
+use mooring_daemon_core::exit::DirectProbe;
 use mooring_daemon_core::meter::CounterReading;
 use mooring_daemon_core::power::HelperEvent;
 use mooring_daemon_core::status::PowerSource;
@@ -979,6 +980,9 @@ pub(crate) struct Harness {
     /// The direct probes' answers, in order, and the reflectors asked.
     pub(crate) probes: RefCell<VecDeque<Result<Ipv4Addr, ProbeFailure>>>,
     pub(crate) probed: RefCell<Vec<(InterfaceIndex, SocketAddrV4)>>,
+    /// The round trip of every direct probe answered: 40 ms unless a test
+    /// changes it.
+    pub(crate) probe_rtt: Cell<Duration>,
     /// How many times the daemon pointed standard error at its log; the
     /// test process's own stderr is never touched.
     pub(crate) redirected: Cell<u32>,
@@ -1073,6 +1077,7 @@ impl Harness {
             readings: Arc::default(),
             probes: RefCell::new(VecDeque::new()),
             probed: RefCell::new(Vec::new()),
+            probe_rtt: Cell::new(Duration::from_millis(40)),
             redirected: Cell::new(0),
             portal_agreement: PortalAgreement::SHIPPED,
             portal: FakePortal::default(),
@@ -1138,6 +1143,16 @@ impl Harness {
 
     /// Runs `work` against the environment a command gets.
     pub(crate) fn with_env<T>(&mut self, work: impl FnOnce(&mut Env<'_>) -> T) -> T {
+        self.with_env_on(None, work)
+    }
+
+    /// [`Harness::with_env`], with `secrets` (when given) in place of the
+    /// harness's own keychain.
+    pub(crate) fn with_env_on<T>(
+        &mut self,
+        secrets: Option<&mut dyn SecretStore>,
+        work: impl FnOnce(&mut Env<'_>) -> T,
+    ) -> T {
         let now = &self.now;
         let step = &self.clock_step;
         let clock = move || {
@@ -1179,6 +1194,7 @@ impl Harness {
         };
         let probe = |index: InterfaceIndex, reflector: SocketAddrV4| {
             self.probed.borrow_mut().push((index, reflector));
+            let rtt = self.probe_rtt.get();
             self.probes
                 .borrow_mut()
                 .pop_front()
@@ -1186,15 +1202,20 @@ impl Harness {
                     stage: mooring_daemon_core::status::ProbeStage::Connect,
                     kind: Some(io::ErrorKind::ConnectionRefused),
                 }))
+                .map(|ip| DirectProbe { ip, rtt })
         };
         let redirected = &self.redirected;
         let redirect = move |_: std::os::fd::BorrowedFd<'_>| {
             redirected.set(redirected.get() + 1);
             Ok(())
         };
-        let mut secrets = RefusingStore {
+        let mut refusing = RefusingStore {
             store: &mut self.secrets,
             refusals: &self.keychain,
+        };
+        let secrets: &mut dyn SecretStore = match secrets {
+            Some(secrets) => secrets,
+            None => &mut refusing,
         };
         let mut env = Env {
             router: RouterEnv {
@@ -1202,7 +1223,7 @@ impl Harness {
                 port: self.port,
                 timeouts: self.timeouts,
             },
-            secrets: &mut secrets,
+            secrets,
             home: Some(self.home.path().as_os_str().to_owned()),
             clock: &clock,
             console: &mut self.console,
