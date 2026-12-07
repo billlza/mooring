@@ -21,9 +21,10 @@ use mooring_model::{
 };
 use serde_json::Value;
 
-use super::apply::{bundle_and_header_of, ready, run, script_hello_and_blobs, stand_in_engines};
-use super::apply_job::added_unpaid;
-use super::deployed::deployed_with;
+use super::apply::{
+    bundle_and_header_of, confirmed_as_rendered, ready, run, script_hello_and_blobs_at,
+};
+use super::apply_job::{added_unpaid, job_as_is, spare_secrets, with_ready_spares};
 use super::support::{Answered, COMMITTED, Expected, ExpectedRemote, Harness, NOW, Refusals};
 use super::user::{fixture, store};
 use crate::daemon::deployed::ENGINES_DIRECTORY;
@@ -96,8 +97,12 @@ pub(super) fn script_unchanged(
     on: &str,
     generation: u64,
 ) {
-    let (_, header) = bundle_and_header_of(harness, engines, deployment, on);
-    script_hello_and_blobs(harness, header.blobs());
+    let (_, header) = bundle_and_header_of(harness, engines, deployment, &node(on));
+    script_hello_and_blobs_at(
+        harness,
+        deployment.node_addresses()[&node(on)].ipv4(),
+        header.blobs(),
+    );
     harness.nodes.expect(
         Expected::Request {
             identity: "ops_ed25519",
@@ -276,10 +281,10 @@ fn keychain_items_left_by_a_commit_fail_node_apply() {
 /// A harness for the job: the deployed daemon's, with stand-in engines in
 /// the support directory.
 fn job(deployment: Deployment) -> Harness {
-    let mut harness = deployed_with(deployment);
-    let engines = harness.support_dir().join(ENGINES_DIRECTORY);
-    stand_in_engines(&mut harness, &engines);
-    harness
+    job_as_is(confirmed_as_rendered(
+        with_ready_spares(deployment),
+        &spare_secrets(),
+    ))
 }
 
 fn log(harness: &Harness) -> String {
@@ -300,7 +305,8 @@ fn log(harness: &Harness) -> String {
 #[test]
 fn the_job_commits_what_its_applies_settle_and_reports_what_waits() {
     let deployment = revoking(2, &[]);
-    let mut harness = job(deployment.clone());
+    let mut harness = job(deployment);
+    let deployment = store(&harness).load().unwrap().deployment;
     let engines = harness.support_dir().join(ENGINES_DIRECTORY);
     unreachable(&harness);
     script_unchanged(&harness, &engines, &deployment, "lon1", 2);
@@ -312,7 +318,7 @@ fn the_job_commits_what_its_applies_settle_and_reports_what_waits() {
             "lon1: applied\n\
              revocation committed on lon1: {SECOND}, which still waits on {waits}\n\
              revocation pending: {SECOND} waits on {waits}\n\
-             apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 1 of 2 node(s) behind applied, 0 revoked at expiry, 1 revocation(s) committed, 1 still pending; 1 failure(s)\n"
+             apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 spare user(s) drawn, 1 of 2 node(s) behind applied, 0 revoked at expiry, 1 revocation(s) committed, 1 still pending; 1 failure(s)\n"
         )),
         "{}",
         outcome.stdout
@@ -369,9 +375,11 @@ fn the_job_records_a_revocation_confirmed_earlier() {
     assert_eq!(
         outcome.stdout,
         format!(
-            "revocation committed on ams1: {SECOND}\n\
+            "spare users: 3 ready\n\
+             no node that confirmed the configuration generation is on another build's bundle\n\
+             revocation committed on ams1: {SECOND}\n\
              revocation committed on lon1: {SECOND}, now revoked; its credentials there are deleted from the keychain\n\
-             apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 of 0 node(s) behind applied, 0 revoked at expiry, 2 revocation(s) committed, 0 still pending; 0 failure(s)\n"
+             apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 spare user(s) drawn, 0 of 0 node(s) behind applied, 0 revoked at expiry, 2 revocation(s) committed, 0 still pending; 0 failure(s)\n"
         )
     );
     assert_eq!(
@@ -418,8 +426,10 @@ fn the_job_revokes_a_user_three_months_after_its_expiry() {
         outcome.stdout,
         format!(
             "revoked {SECOND}: suspended at expiry since 2026-07-05 20:20:00 UTC, its service expired at 2026-07-05 19:20:00 UTC and was not renewed in three months\n\
+             spare users: 3 ready\n\
+             no node that confirmed the configuration generation is on another build's bundle\n\
              revocation pending: {SECOND} waits on ams1 ({adopted}), lon1 ({adopted})\n\
-             apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 of 0 node(s) behind applied, 1 revoked at expiry, 0 revocation(s) committed, 1 still pending; 0 failure(s)\n"
+             apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 spare user(s) drawn, 0 of 0 node(s) behind applied, 1 revoked at expiry, 0 revocation(s) committed, 1 still pending; 0 failure(s)\n"
         )
     );
     let after = store(&harness).load().unwrap().deployment;
@@ -661,6 +671,8 @@ fn a_clock_that_stepped_back_records_no_revocation() {
     assert!(
         outcome.stdout.contains(&format!(
             "removals skipped: the clock stepped back\n\
+             spare users: 3 ready\n\
+             no node that confirmed the configuration generation is on another build's bundle\n\
              revocations not recorded: the clock stepped back, and a record would date a revocation by it\n\
              revocation pending: {SECOND} waits on ams1 ({recorded}), lon1 ({recorded})\n"
         )),
@@ -670,7 +682,7 @@ fn a_clock_that_stepped_back_records_no_revocation() {
     // The refused step is the one failure; what waits is counted.
     assert!(
         outcome.stdout.ends_with(
-            ": 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 of 0 node(s) behind applied, 0 revoked at expiry, 0 revocation(s) committed, 1 still pending; 1 failure(s)\n"
+            ": 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 spare user(s) drawn, 0 of 0 node(s) behind applied, 0 revoked at expiry, 0 revocation(s) committed, 1 still pending; 1 failure(s)\n"
         ),
         "{}",
         outcome.stdout
@@ -794,6 +806,12 @@ fn a_revocation_the_store_cannot_record_fails_the_run() {
     let outcome = harness.run(&["apply", "--now"]);
     assert_eq!(outcome.code, EXIT_LOCAL);
     let lines: Vec<&str> = outcome.stdout.lines().collect();
+    assert_eq!(lines[0], "spare users: 3 ready");
+    assert_eq!(
+        lines[1],
+        "no node that confirmed the configuration generation is on another build's bundle"
+    );
+    let lines = &lines[2..];
     assert!(
         lines[0].starts_with(&format!(
             "recording the revocation of {SECOND} on ams1 failed: the state was not changed: "
@@ -825,7 +843,8 @@ fn a_revocation_the_store_cannot_record_fails_the_run() {
 #[test]
 fn a_state_unreadable_after_the_applies_records_no_revocation() {
     let deployment = revoking(2, &[("ams1", 2)]);
-    let mut harness = job(deployment.clone());
+    let mut harness = job(deployment);
+    let deployment = store(&harness).load().unwrap().deployment;
     let engines = harness.support_dir().join(ENGINES_DIRECTORY);
     script_unchanged(&harness, &engines, &deployment, "lon1", 2);
     let state = store(&harness).state_path();

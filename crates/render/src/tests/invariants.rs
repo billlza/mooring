@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use ipnet::Ipv4Net;
-use mooring_agent_proto::{ManagedFile, StatsEmail};
+use mooring_agent_proto::{HostFile, HostProfile, ManagedFile, StatsEmail};
 use mooring_fixtures::Fixture;
 use mooring_keys::x25519::{RealityKeyPair, WgKeyPair};
 use mooring_model::exit::ProbeProtocol;
@@ -421,12 +421,20 @@ fn nftables_guards_the_engines_and_scopes_every_public_rule() {
                 .filter(|line| line.contains("meta skuid"))
                 .map(str::trim)
                 .collect();
-            assert_eq!(guard.len(), 6);
+            assert_eq!(guard.len(), 8);
             assert!(
                 guard[0].ends_with("oifname \"wgexit\" ip daddr != 10.77.0.0/16 jump exit_flow")
             );
             assert!(guard[3].ends_with("counter name xray_guard reject"));
             assert!(guard[5].ends_with("counter name hy2_guard reject"));
+            assert_eq!(
+                guard[6..],
+                [
+                    "meta skuid \"root\" ct direction original ip daddr 127.0.0.1 tcp dport 10085 accept",
+                    "meta skuid \"mooring-watch\" ct direction original ip daddr 127.0.0.1 tcp dport 10085 accept",
+                ],
+                "the API takes the agent and the watch"
+            );
             // Each per-source set carries one kind of stateful expression.
             let set_of = |needle: &str| {
                 let line = text.lines().find(|line| line.contains(needle)).unwrap();
@@ -578,6 +586,71 @@ fn chain<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// The account a unit of the host profile runs as: its `User=` line.
+fn unit_account(file: HostFile) -> String {
+    HostProfile::CURRENT
+        .render(file)
+        .lines()
+        .find_map(|line| line.strip_prefix("User="))
+        .unwrap_or_else(|| panic!("{file:?} runs as no User="))
+        .to_owned()
+}
+
+/// Xray's API adds users (design §13.6), and the ruleset tells who may
+/// connect to it only by the connecting account. So the watch's unit runs
+/// as an account the API admits, and the hourly target check's, which
+/// reads a third party's replies, as one it refuses. The output chain's
+/// last rule rejects every connection to the API, one rule before it admits
+/// the watch's, and every rule before it that could let a connection
+/// through (`accept`, `jump`, `goto` or `return`) keys on an account other
+/// than the check's: a rule keyed on none would pass the check's too.
+#[test]
+fn the_api_admits_the_watch_and_refuses_the_target_check() {
+    let watch = unit_account(HostFile::WatchUnit);
+    let check = unit_account(HostFile::TargetCheckUnit);
+    assert_ne!(
+        check, "root",
+        "the agent runs as root, which the API admits"
+    );
+    let api = "ip daddr 127.0.0.1 tcp dport 10085";
+    for fixture in fixtures() {
+        for id in fixture.deployment.nodes().keys() {
+            let bundle = vps(&fixture, id);
+            let output = chain(bundle.file(ManagedFile::Nftables).expose_text(), "output");
+            let (last, before) = output
+                .split_last()
+                .unwrap_or_else(|| panic!("{id}: the output chain is empty"));
+            assert_eq!(
+                *last,
+                format!("ct direction original {api} reject"),
+                "{id}: every other account's connection to the API is rejected"
+            );
+            let admitted = format!("meta skuid \"{watch}\" ct direction original {api} accept");
+            assert!(
+                before.contains(&admitted.as_str()),
+                "{id}: the watch, {watch}, reads the API"
+            );
+            for rule in before {
+                let passes = rule.ends_with(" accept")
+                    || rule.ends_with(" return")
+                    || rule.contains(" jump ")
+                    || rule.contains(" goto ");
+                if !passes {
+                    continue;
+                }
+                let account = rule
+                    .strip_prefix("meta skuid \"")
+                    .and_then(|rest| rest.split_once('"'))
+                    .map(|(account, _)| account);
+                assert!(
+                    account.is_some_and(|account| account != check),
+                    "{id}: `{rule}` can let the target check's account, {check}, through to the API"
+                );
+            }
+        }
+    }
+}
+
 /// Fail-closed settings of `nftables.conf` that a re-accepted golden could
 /// otherwise lose silently (design §8.5).
 #[test]
@@ -626,6 +699,18 @@ fn nftables_drops_by_default_and_gates_exit_traffic_first() {
                 "the gate comes before any owner-guard accept"
             );
             assert!(output[3].starts_with("meta skuid"));
+            // Xray's API adds users (design §13.6): the agent and the watch
+            // may connect to it, and every other connection is rejected,
+            // after the engines' own guards.
+            assert_eq!(
+                output[output.len() - 3..],
+                [
+                    "meta skuid \"root\" ct direction original ip daddr 127.0.0.1 tcp dport 10085 accept",
+                    "meta skuid \"mooring-watch\" ct direction original ip daddr 127.0.0.1 tcp dport 10085 accept",
+                    "ct direction original ip daddr 127.0.0.1 tcp dport 10085 reject",
+                ],
+                "the API's rules end the output chain"
+            );
 
             let reflector = input
                 .iter()

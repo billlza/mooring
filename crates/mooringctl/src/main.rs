@@ -161,9 +161,13 @@ mod user_history;
 #[cfg(target_os = "macos")]
 mod user_make_up;
 #[cfg(target_os = "macos")]
+mod user_opening;
+#[cfg(target_os = "macos")]
 mod user_quota;
 #[cfg(target_os = "macos")]
 mod user_revoke;
+#[cfg(target_os = "macos")]
+mod user_spares;
 
 use std::io;
 use std::process::ExitCode;

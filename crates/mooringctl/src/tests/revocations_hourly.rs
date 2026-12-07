@@ -11,6 +11,7 @@ use mooring_model::{AgreementVersion, ConfigGeneration, Deployment, ExpiryRevoca
 use serde_json::Value;
 
 use super::apply_hourly::pay;
+use super::apply_job::with_ready_spares;
 use super::apply_job::{FIRST, SECOND, added_unpaid, at, job, log, status, unreachable, user};
 use super::revocations::{script_unchanged, user_items};
 use super::support::NOW;
@@ -31,7 +32,7 @@ fn an_hourly_firing_records_the_revocations_its_applies_settle() {
     });
     // The deployment once the firing has resumed FIRST.
     let resumed = {
-        let mut parts = before.clone().into_parts();
+        let mut parts = with_ready_spares(before.clone()).into_parts();
         user(&mut parts, FIRST).resume().unwrap();
         parts.config_generation = parts.config_generation.next().unwrap();
         Deployment::try_from(parts).unwrap()

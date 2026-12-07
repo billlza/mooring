@@ -5,19 +5,22 @@
 //! several topics share.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use mooring_agent_proto::{
     AgentError, Arch, BlobLen, BundleFiles, BundleHeader, EngineSet, Generation, Halt, HostFacts,
-    HostProfile, IfName, KernelIdent, KernelRelease, ManagedFile, PortRange, Sha256Hex,
+    HostProfile, IfName, KernelIdent, KernelRelease, ManagedFile, PortRange, Restarts, Sha256Hex,
     ShutdownReason, TxnState, UnixTime,
 };
 
+use serde_json::{Value, json};
+
 use crate::blobs::{digest_of, put};
-use crate::host::Tool;
+use crate::host::{Tool, ToolOutput};
 use crate::paths::Paths;
 use crate::store::write_json;
 use crate::tests::{
@@ -96,6 +99,179 @@ pub(super) struct Tunnel {
     pub(super) active: Cell<bool>,
 }
 
+/// The running Xray's VLESS users as the stand-in node follows them: a
+/// restart of its unit loads the current generation's clients, `xray api
+/// adu` adds a request's (refusing an email the inbound holds, in any case,
+/// and exiting 0 all the same), `xray api rmu` removes an inbound's by email
+/// (refusing an email it does not hold, and exiting 0 all the same), and
+/// `xray api inbounduser` prints an inbound's, each as the pinned source
+/// does (`txn::xray_users`).
+#[derive(Debug, Default)]
+pub(super) struct StandInXray {
+    /// The clients each inbound holds, by tag.
+    pub(super) held: RefCell<BTreeMap<String, Vec<Value>>>,
+    /// It is not running: `systemctl is-active` says so until a restart.
+    pub(super) stopped: Cell<bool>,
+    /// It is reloading: `systemctl is-active` says so, exiting 0, as
+    /// systemd does for a unit reloading.
+    pub(super) reloading: bool,
+    /// `adu` adds nothing: the engine refuses each user.
+    pub(super) refuses: bool,
+    /// `adu` and `rmu` cannot reach the API and exit 1.
+    pub(super) unreachable: bool,
+    /// `rmu` removes nothing: the engine refuses each removal.
+    pub(super) rmu_refuses: bool,
+    /// Xray stops once `systemctl is-active mooring-xray.service` has been
+    /// asked this many more times, as between a check and the swap.
+    pub(super) stops_after_asked: Cell<Option<u32>>,
+    /// `systemctl is-active mooring-xray.service`, as the users' step asks
+    /// it, cannot be started (`ENOENT`); the health check's, over every
+    /// unit, can.
+    pub(super) unstartable: bool,
+    /// `inbounduser` prints this instead.
+    pub(super) prints: Option<String>,
+    /// The requests `adu` was given, as it read them.
+    pub(super) requests: RefCell<Vec<String>>,
+    /// The removals `rmu` was given: the inbound's tag and the emails.
+    pub(super) removals: RefCell<Vec<(String, Vec<String>)>>,
+}
+
+impl StandInXray {
+    /// A restart, which reads the configuration in `generation`.
+    fn restart(&self, generation: &Path) {
+        let text =
+            fs::read_to_string(generation.join(ManagedFile::XrayConfig.file_name())).unwrap();
+        let config: Value = serde_json::from_str(&text).unwrap();
+        let mut held = self.held.borrow_mut();
+        held.clear();
+        for inbound in config["inbounds"].as_array().unwrap() {
+            if let Some(clients) = inbound["settings"]["clients"].as_array() {
+                held.insert(inbound["tag"].as_str().unwrap().to_owned(), clients.clone());
+            }
+        }
+        self.stopped.set(false);
+    }
+
+    /// `xray api adu` with `request`, which must be root's alone.
+    fn add(&self, request: &str) -> ToolOutput {
+        assert_eq!(mode(request), 0o600, "{request}");
+        let text = fs::read_to_string(request).unwrap();
+        self.requests.borrow_mut().push(text.clone());
+        if self.unreachable {
+            return failed(b"failed to dial 127.0.0.1:10085\n");
+        }
+        let request: Value = serde_json::from_str(&text).unwrap();
+        let mut printed = String::new();
+        let mut added = 0;
+        let mut held = self.held.borrow_mut();
+        for inbound in request["inbounds"].as_array().unwrap() {
+            let tag = inbound["tag"].as_str().unwrap();
+            printed += &format!("processing inbound: {tag}\n");
+            let users = held.entry(tag.to_owned()).or_default();
+            for client in inbound["settings"]["clients"].as_array().unwrap() {
+                let email = client["email"].as_str().unwrap();
+                printed += &format!("add user: {email}\n");
+                let holds =
+                    |user: &Value| user["email"].as_str().unwrap().eq_ignore_ascii_case(email);
+                if self.refuses {
+                    printed += "rpc error: code = Unknown desc = failed to add user\n";
+                } else if users.iter().any(holds) {
+                    printed +=
+                        &format!("rpc error: code = Unknown desc = User {email} already exists.\n");
+                } else {
+                    users.push(client.clone());
+                    printed += "result: ok\n";
+                    added += 1;
+                }
+            }
+        }
+        printed += &format!("Added {added} user(s) in total.\n");
+        ok(printed.as_bytes())
+    }
+
+    /// `xray api rmu -tag=<tag> <email>…`: each held email removed, in any
+    /// case, as the validator keys them.
+    fn remove(&self, tag: &str, emails: &[&str]) -> ToolOutput {
+        self.removals.borrow_mut().push((
+            tag.to_owned(),
+            emails.iter().map(|email| (*email).to_owned()).collect(),
+        ));
+        if self.unreachable {
+            return failed(b"failed to dial 127.0.0.1:10085\n");
+        }
+        let mut printed = String::new();
+        let mut removed = 0;
+        let mut held = self.held.borrow_mut();
+        let users = held.entry(tag.to_owned()).or_default();
+        for email in emails {
+            printed += &format!("remove user: {email}\n");
+            let holds = |user: &Value| user["email"].as_str().unwrap().eq_ignore_ascii_case(email);
+            if self.rmu_refuses {
+                printed += "rpc error: code = Unknown desc = failed to remove user\n";
+            } else if users.iter().any(holds) {
+                users.retain(|user| !holds(user));
+                removed += 1;
+            } else {
+                printed += &format!("rpc error: code = Unknown desc = User {email} not found.\n");
+            }
+        }
+        printed += &format!("Removed {removed} user(s) in total.\n");
+        ok(printed.as_bytes())
+    }
+
+    /// Whether Xray runs, as `systemctl is-active` is asked of its unit: it
+    /// stops once [`Self::stops_after_asked`] runs out.
+    fn asked_active(&self) -> bool {
+        match self.stops_after_asked.get() {
+            Some(0) => {
+                self.stopped.set(true);
+                self.stops_after_asked.set(None);
+            }
+            Some(left) => self.stops_after_asked.set(Some(left - 1)),
+            None => {}
+        }
+        !self.stopped.get()
+    }
+
+    /// `xray api inbounduser -tag=<tag>`: the users last first, as the
+    /// engine's map keeps no order, with every zero or empty field left out.
+    fn list(&self, tag: &str) -> ToolOutput {
+        if self.unreachable {
+            return failed(b"failed to dial 127.0.0.1:10085\n");
+        }
+        if let Some(text) = &self.prints {
+            return ok(text.as_bytes());
+        }
+        let held = self.held.borrow();
+        let users: Vec<Value> = held
+            .get(tag)
+            .into_iter()
+            .flatten()
+            .rev()
+            .map(|client| {
+                let mut account = json!({
+                    "_TypedMessage_": "xray.proxy.vless.Account",
+                    "id": client["id"],
+                });
+                if client["flow"] != "" {
+                    account["flow"] = client["flow"].clone();
+                }
+                let mut user = json!({ "email": client["email"], "account": account });
+                if client["level"] != 0 {
+                    user["level"] = client["level"].clone();
+                }
+                user
+            })
+            .collect();
+        let reply = if users.is_empty() {
+            json!({})
+        } else {
+            json!({ "users": users })
+        };
+        ok(format!("{}\n\n", serde_json::to_string_pretty(&reply).unwrap()).as_bytes())
+    }
+}
+
 /// How a tool fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolFault {
@@ -110,6 +286,8 @@ pub(super) enum ToolFault {
 pub(super) struct Faults {
     /// The tunnel followed as systemd and wg-quick run it ([`Tunnel`]).
     pub(super) tunnel: Option<Tunnel>,
+    /// `useradd` fails, as with `/etc/passwd` locked.
+    pub(super) useradd_fails: bool,
     /// A `wg-quick down` of the agent's own fails in a hook.
     pub(super) wg_down_fails: bool,
     /// Validator output that fails validation (Xray's `-test`).
@@ -166,6 +344,8 @@ pub(super) struct Faults {
     pub(super) xray_copy: RefCell<Option<String>>,
     /// Staged programs (an engine, a new agent) cannot be started.
     pub(super) unstartable_programs: bool,
+    /// The running Xray's users.
+    pub(super) xray: StandInXray,
 }
 
 pub(super) struct World {
@@ -216,6 +396,9 @@ impl World {
         let interface = self.paths.wgexit_accept_local();
         let conf = self.paths.wg_conf_link();
         let validate = self.paths.validate_dir();
+        let current = self.paths.current();
+        let (passwd, group) = (self.paths.passwd(), self.paths.group());
+        let (uid, gid) = crate::tests::own_ids(&self.paths);
         FakeNode::answering(
             now,
             Box::new(move |tool, args| {
@@ -283,6 +466,18 @@ impl World {
                     (Tool::Nft, ["-j", "list", "chain", ..]) => ok(guards.as_bytes()),
                     (Tool::Systemctl, ["restart" | "start", ..]) if faults.restart => failed(b"Job failed.\n"),
                     (Tool::SystemdRun, args) if faults.launch && args.contains(&"txn") => failed(b"Failed to start transient service unit.\n"),
+                    (Tool::Systemctl, ["is-active", "mooring-xray.service"]) => {
+                        if faults.xray.unstartable {
+                            return Err(std::io::Error::from_raw_os_error(ENOENT));
+                        }
+                        if !faults.xray.asked_active() {
+                            exited(3, b"inactive\n", b"")
+                        } else if faults.xray.reloading {
+                            ok(b"reloading\n")
+                        } else {
+                            ok(b"active\n")
+                        }
+                    }
                     (Tool::Systemctl, ["is-active", ..]) if faults.unit_failed => ok(b"active\nfailed\nactive\n"),
                     (Tool::Systemctl, ["is-active", ..]) => ok(b"active\nactive\nactive\n"),
                     (Tool::Ss, _) => {
@@ -333,6 +528,20 @@ impl World {
                             ok(b"")
                         }
                     }
+                    (Tool::Systemctl, ["restart", "mooring-xray.service"]) => {
+                        faults.xray.restart(&current);
+                        ok(b"")
+                    }
+                    // The account tools, as Debian's change the databases.
+                    (Tool::Groupadd, ["--system", name]) => {
+                        append(&group, &format!("{name}:x:{gid}:\n"));
+                        ok(b"")
+                    }
+                    (Tool::Useradd, _) if faults.useradd_fails => failed(b"useradd: cannot lock /etc/passwd; try again later.\n"),
+                    (Tool::Useradd, [.., "--home-dir", home, "--shell", shell, "--gid", _, name]) => {
+                        append(&passwd, &format!("{name}:x:{uid}:{gid}::{home}:{shell}\n"));
+                        ok(b"")
+                    }
                     _ => ok(b""),
                 })
             }),
@@ -377,6 +586,13 @@ impl World {
                     Some(error) => failed(error.as_bytes()),
                     None => ok(b""),
                 },
+                ("xray", ["api", "adu", "--server=127.0.0.1:10085", request]) => faults.xray.add(request),
+                ("xray", ["api", "rmu", "--server=127.0.0.1:10085", tag, "--", emails @ ..]) => {
+                    faults.xray.remove(tag.strip_prefix("-tag=").unwrap(), emails)
+                }
+                ("xray", ["api", "inbounduser", "--server=127.0.0.1:10085", tag]) => {
+                    faults.xray.list(tag.strip_prefix("-tag=").unwrap())
+                }
                 (_, ["self-test"]) => match &faults.self_test {
                     Some(output) => ok(output.as_bytes()),
                     None => ok(b"1\n"),
@@ -452,11 +668,23 @@ impl World {
         txn::status(&self.paths, Generation::new(generation)).unwrap()
     }
 
-    /// Apply, then run the transaction unit, as systemd would.
+    /// Apply, restarts allowed, then run the transaction unit, as systemd
+    /// would.
     pub(super) fn apply_and_run(&self, node: &FakeNode, header: BundleHeader) -> TxnState {
+        self.apply_and_run_with(node, header, Restarts::Allowed)
+    }
+
+    /// Apply with `restarts`, then run the transaction unit, as systemd
+    /// would.
+    pub(super) fn apply_and_run_with(
+        &self,
+        node: &FakeNode,
+        header: BundleHeader,
+        restarts: Restarts,
+    ) -> TxnState {
         let generation = header.config_generation;
         assert_eq!(
-            txn::apply(&self.paths, node, header),
+            txn::apply(&self.paths, node, header, restarts),
             Ok(Launched::Launched(generation))
         );
         txn::run(&self.paths, node, generation).unwrap();
@@ -469,6 +697,13 @@ impl World {
         assert_eq!(self.apply_and_run(node, header), TxnState::AwaitingConfirm);
         assert_eq!(txn::confirm(&self.paths, node, generation), Ok(generation));
     }
+}
+
+/// Appends `line` to the file at `path`.
+fn append(path: &Path, line: &str) {
+    let mut text = fs::read_to_string(path).unwrap();
+    text.push_str(line);
+    fs::write(path, text).unwrap();
 }
 
 pub(crate) fn facts() -> HostFacts {

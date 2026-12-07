@@ -4,7 +4,7 @@
 //! standard output, which names users by id; the log's lines, which count
 //! users and name none (design §15.7: a log line can outlive the 13 months
 //! the agreement keeps a user's records); and, with `--json`, one JSON line
-//! (version 2): `{"version":2,"at":<secs>,"ran":false}` for a firing outside
+//! (version 4): `{"version":4,"at":<secs>,"ran":false}` for a firing outside
 //! the window that found nothing to resume, otherwise `ran: true` with
 //! `form`, `policy`, `removals`, `nodes` and `revocations` (2026-11-12: what
 //! the node applies settled and what still waits). The `form` is `full` for
@@ -12,12 +12,14 @@
 //! window, whose `removals` is `null`, and whose `nodes` and `revocations`
 //! are `null` when it resumed no one and so applied no node. Version 1 had
 //! no `form`, and every run it reported was the whole job.
+//! Version 3 adds the full run's spare-user step; an hourly resume reports it as null.
+//! Version 4 adds render drift on full runs.
 
 use std::io::Write;
 
 use mooring_daemon_core::apply::{Kept, Lapse, Lapsed, Suspension, Unrenewed};
 use mooring_model::user::SuspendReason;
-use mooring_model::{NodeId, UnixTime, UserId};
+use mooring_model::{ConfigGeneration, NodeId, UnixTime, UserId};
 use serde::Serialize;
 
 use crate::error::CommandError;
@@ -26,7 +28,7 @@ use crate::revocation::{Commits, Pending};
 use crate::state::output;
 
 /// The version of the `--json` outcome.
-pub(crate) const OUTCOME_VERSION: u32 = 2;
+pub(crate) const OUTCOME_VERSION: u32 = 4;
 
 /// What refused the policy step, in words that name no user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -373,6 +375,203 @@ impl Removals {
 
 const SKIPPED: &str = "removals skipped: the clock stepped back";
 
+/// What the spare users' step changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct SparesDone {
+    /// The spare users drawn.
+    pub(crate) drawn: usize,
+    /// The credentials given to spare users drawn earlier, one per spare
+    /// and node.
+    pub(crate) credentials: usize,
+    /// The spare users ready once it ran.
+    pub(crate) ready: usize,
+}
+
+/// Which part of the spare users' step failed. The log says this alone,
+/// since the error may name a spare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SparesFailure {
+    /// The state cannot be read.
+    State,
+    /// Their ids or credentials could not be made.
+    Credentials,
+    /// Their credentials or the configuration change could not be written.
+    Change,
+}
+
+impl SparesFailure {
+    const fn words(self) -> &'static str {
+        match self {
+            Self::State => "the state cannot be read",
+            Self::Credentials => "their ids or credentials could not be made",
+            Self::Change => "their credentials or the configuration change could not be written",
+        }
+    }
+}
+
+/// The spare users' step's outcome. It counts spares and names none: each
+/// id is a user's to come. Only a failure's error, in the report, may name
+/// one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Spares {
+    /// Not run: the run is outside the window (`apply --now`).
+    OutsideWindow,
+    /// It ran.
+    Done(SparesDone),
+    /// It failed, and changed nothing.
+    Failed {
+        /// Which part failed.
+        kind: SparesFailure,
+        /// Why, which may name a spare.
+        error: String,
+    },
+}
+
+impl Spares {
+    /// Its line in the report: a failure with its error.
+    pub(crate) fn line(&self) -> String {
+        match self {
+            Self::Failed { error, .. } => format!("spare users not topped up: {error}"),
+            Self::OutsideWindow | Self::Done(_) => self.log_line(),
+        }
+    }
+
+    /// Its line in the log, which names no spare: a failure by its kind.
+    pub(crate) fn log_line(&self) -> String {
+        match self {
+            Self::OutsideWindow => {
+                "spare users left as they are: outside the apply window, where the restart they need is expected"
+                    .to_owned()
+            }
+            Self::Done(done) if done.drawn == 0 && done.credentials == 0 => {
+                format!("spare users: {} ready", done.ready)
+            }
+            Self::Done(done) => format!(
+                "spare users: {} drawn, {} credential set(s) given on nodes that lacked them; {} ready",
+                done.drawn, done.credentials, done.ready
+            ),
+            Self::Failed { kind, .. } => format!("spare users not topped up: {}", kind.words()),
+        }
+    }
+
+    const fn failures(&self) -> usize {
+        match self {
+            Self::Failed { .. } => 1,
+            Self::OutsideWindow | Self::Done(_) => 0,
+        }
+    }
+
+    const fn drawn(&self) -> usize {
+        match self {
+            Self::Done(done) => done.drawn,
+            Self::OutsideWindow | Self::Failed { .. } => 0,
+        }
+    }
+}
+
+/// Which part of the render-drift step failed. The log says this alone,
+/// since an error rendering a bundle may name a user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DriftFailure {
+    /// The state cannot be read.
+    State,
+    /// The deployment's secrets cannot be read from the keychain.
+    Secrets,
+    /// The engines this build pins cannot be read.
+    Engines,
+    /// A node's bundle could not be rendered.
+    Render,
+    /// The configuration change could not be written.
+    Change,
+}
+
+impl DriftFailure {
+    const fn words(self) -> &'static str {
+        match self {
+            Self::State => "the state cannot be read",
+            Self::Secrets => "the deployment's secrets cannot be read from the keychain",
+            Self::Engines => "the engines this build pins cannot be read",
+            Self::Render => "a node's bundle could not be rendered",
+            Self::Change => "the configuration change could not be written",
+        }
+    }
+}
+
+/// The nodes on another build's bundle, and the generation made for them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Regenerated {
+    /// The nodes, in id order.
+    pub(crate) nodes: Vec<NodeId>,
+    /// The deployment's new generation, which every applied node is behind.
+    pub(crate) generation: ConfigGeneration,
+}
+
+/// The render-drift step's outcome. A node at the deployment's generation
+/// is on another build's bundle when the bundle it confirmed is not the
+/// one this build renders for it now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Drift {
+    /// Not looked for: the run is outside the window (`apply --now`).
+    OutsideWindow,
+    /// No node at the deployment's generation is on another build's
+    /// bundle, or none is at it.
+    NoneFound,
+    /// Some were, and the deployment was given a new generation for them.
+    Regenerated(Regenerated),
+    /// It failed, and changed nothing.
+    Failed {
+        /// Which part failed.
+        kind: DriftFailure,
+        /// Why, which may name a user.
+        error: String,
+    },
+}
+
+impl Drift {
+    /// Its line in the report: a failure with its error.
+    pub(crate) fn line(&self) -> String {
+        match self {
+            Self::Failed { error, .. } => format!("{NOT_HANDLED}: {error}"),
+            Self::OutsideWindow | Self::NoneFound | Self::Regenerated(_) => self.log_line(),
+        }
+    }
+
+    /// Its line in the log, which names no user: a failure by its kind.
+    pub(crate) fn log_line(&self) -> String {
+        match self {
+            Self::OutsideWindow => {
+                "nodes on another build's bundle left as they are: outside the apply window, where the restart they need is expected"
+                    .to_owned()
+            }
+            Self::NoneFound => "no node that confirmed the configuration generation is on another build's bundle".to_owned(),
+            Self::Regenerated(regenerated) => format!(
+                "on another build's bundle: {}; generation {} made, so that the node applies below carry this build's",
+                regenerated
+                    .nodes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                regenerated.generation
+            ),
+            Self::Failed { kind, .. } => format!("{NOT_HANDLED}: {}", kind.words()),
+        }
+    }
+
+    const fn failures(&self) -> usize {
+        match self {
+            Self::Failed { .. } => 1,
+            Self::OutsideWindow | Self::NoneFound | Self::Regenerated(_) => 0,
+        }
+    }
+}
+
+const NOT_HANDLED: &str = "nodes on another build's bundle not handled";
+
 /// How one node's apply ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -562,6 +761,10 @@ pub(crate) enum Form {
     Full {
         /// The removals.
         removals: Removals,
+        /// Top up spare users inside the nightly window.
+        spares: Spares,
+        /// Updated bundles detected in the nightly window.
+        drift: Drift,
         /// The applies of the nodes behind, and the revocations recorded.
         applies: Applies,
     },
@@ -603,6 +806,8 @@ struct Ran<'a> {
     form: FormName,
     policy: &'a PolicyOutcome,
     removals: Option<&'a Removals>,
+    spares: Option<&'a Spares>,
+    drift: Option<&'a Drift>,
     nodes: Option<&'a [NodeOutcome]>,
     revocations: Option<&'a Revocations>,
 }
@@ -620,9 +825,15 @@ impl Outcome {
     /// each revocation not recorded or whose keychain items were left (or
     /// the revocations as a whole when the state could not be read). A user
     /// still pending is no failure: the node that holds it back is reported.
+    /// Full runs also count spare-user and render-drift failures.
     pub(crate) fn failures(&self) -> usize {
         let removals = match &self.form {
-            Form::Full { removals, .. } => removals.failures(),
+            Form::Full {
+                removals,
+                spares,
+                drift,
+                ..
+            } => removals.failures() + spares.failures() + drift.failures(),
             Form::ExpiryResumes { .. } => 0,
         };
         let applies = self.applies().map_or(0, |applies| {
@@ -651,9 +862,14 @@ impl Outcome {
     pub(crate) fn finish(&self, out: &mut dyn Write, json: bool) -> Result<(), CommandError> {
         let applies = self.applies();
         if json {
-            let (form, removals) = match &self.form {
-                Form::Full { removals, .. } => (FormName::Full, Some(removals)),
-                Form::ExpiryResumes { .. } => (FormName::ExpiryResumes, None),
+            let (form, removals, spares, drift) = match &self.form {
+                Form::Full {
+                    removals,
+                    spares,
+                    drift,
+                    ..
+                } => (FormName::Full, Some(removals), Some(spares), Some(drift)),
+                Form::ExpiryResumes { .. } => (FormName::ExpiryResumes, None, None, None),
             };
             return json_line(
                 out,
@@ -664,6 +880,8 @@ impl Outcome {
                     form,
                     policy: &self.policy,
                     removals,
+                    spares,
+                    drift,
                     nodes: applies.map(|applies| applies.nodes.as_slice()),
                     revocations: applies.map(|applies| &applies.revocations),
                 },
@@ -694,7 +912,12 @@ impl Outcome {
         // The revocations are said only when the run had to do with one, so
         // that a run without one reads as it always did.
         match &self.form {
-            Form::Full { removals, applies } => {
+            Form::Full {
+                removals,
+                spares,
+                applies,
+                ..
+            } => {
                 let removed = match removals {
                     Removals::Skipped => 0,
                     Removals::Done(done) => done.removed.len(),
@@ -708,7 +931,8 @@ impl Outcome {
                     )
                 };
                 format!(
-                    "apply at {at}: {suspended} suspended, {resumed} resumed, {held_back} held back, {kept} kept suspended, {removed} removed, {}{revocations}; {failures} failure(s)",
+                    "apply at {at}: {suspended} suspended, {resumed} resumed, {held_back} held back, {kept} kept suspended, {removed} removed, {} spare user(s) drawn, {}{revocations}; {failures} failure(s)",
+                    spares.drawn(),
                     applied(&applies.nodes)
                 )
             }
