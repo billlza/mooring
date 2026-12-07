@@ -21,7 +21,7 @@ use super::support::{Answered, Expected, ExpectedRemote, Harness, NOW, PINNED, S
 use super::user::{fixture, harness_with, state_bytes, store};
 use crate::error::{EXIT_LOCAL, LocalError};
 use crate::node::NodeError;
-use crate::user::fresh_user_id_from;
+use crate::user_spares::{fresh_user_id_from, new_user, top_up};
 
 fn users(harness: &Harness) -> Vec<UserId> {
     store(harness)
@@ -144,6 +144,36 @@ fn a_new_users_id_is_drawn_clear_of_every_users_source_address() {
     assert_eq!(
         fresh_user_id_from(&deployment, &[], || Ok(draws.next().unwrap())).unwrap(),
         fresh
+    );
+    // A pre-guard spare may already use an assigned source. Neither allocating
+    // a new user nor refilling the pool may assign that collision.
+    let old_spare = mooring_model::SpareUser {
+        id: twin.clone(),
+        per_node: BTreeMap::new(),
+    };
+    let mut parts = deployment.clone().into_parts();
+    parts.spares.push(old_spare.clone());
+    let legacy = mooring_model::Deployment::try_from(parts).unwrap();
+    let next = new_user(&legacy).unwrap();
+    assert!(!next.takes_spare);
+    assert_ne!(source(&next.id), source(&twin));
+    let rebuilt = top_up(&legacy).unwrap().unwrap();
+    assert_eq!(rebuilt.spares.len(), mooring_model::SPARE_USERS);
+    let addresses: std::collections::BTreeSet<_> =
+        rebuilt.spares.iter().map(|s| source(&s.id)).collect();
+    assert_eq!(addresses.len(), rebuilt.spares.len());
+    assert!(!addresses.contains(&source(&twin)));
+    // The other freshly generated spares in the same transaction also reserve
+    // their addresses before anything is committed.
+    let pending = mooring_model::SpareUser {
+        id: fresh.clone(),
+        ..old_spare
+    };
+    let unused = UserId::from_low_bits(11);
+    let mut sequence = [fresh.clone(), unused.clone()].into_iter();
+    assert_eq!(
+        fresh_user_id_from(&deployment, &[pending], || Ok(sequence.next().unwrap())).unwrap(),
+        unused
     );
     let mut count = 0;
     let refused = fresh_user_id_from(&deployment, &[], || {

@@ -95,7 +95,10 @@ pub(crate) struct UserExit {
 /// (`UserSourceCollision`, naming both) whether the guard covers them or
 /// not, so that a user's acceptance of the agreement never makes the node
 /// fail to render.
-pub(crate) fn user_exits(node: &NodeId, served: &[Served]) -> Result<Vec<UserExit>, RenderError> {
+pub(crate) fn user_exits<'a>(
+    node: &NodeId,
+    served: impl IntoIterator<Item = &'a Served>,
+) -> Result<Vec<UserExit>, RenderError> {
     let mut seen: BTreeMap<UserSource, &UserId> = BTreeMap::new();
     let mut exits = Vec::new();
     for served in served {
@@ -210,6 +213,8 @@ pub(crate) struct Identities {
     /// active and suspended users and spare users, in id order, then the
     /// probe.
     pub(crate) kept: Vec<Served>,
+    /// Routes for assigned, retained identities that accepted the guard.
+    pub(crate) user_exits: Vec<UserExit>,
     /// The identities Xray's clients admit: active users, in id order, then
     /// the probe.
     pub(crate) served: Vec<Served>,
@@ -267,6 +272,13 @@ pub(crate) fn identities(
             },
         );
     }
+    let user_exits = user_exits(
+        id,
+        by_id
+            .values()
+            .filter(|holder| holder.standing != Standing::Held)
+            .map(|holder| &holder.credentials),
+    )?;
     for spare in deployment.spares().values() {
         let Some(public) = spare.per_node.get(id) else {
             continue;
@@ -303,7 +315,11 @@ pub(crate) fn identities(
         .filter(|holder| holder.standing != Standing::Held)
         .map(|holder| holder.credentials)
         .collect();
-    Ok(Identities { kept, served })
+    Ok(Identities {
+        kept,
+        served,
+        user_exits,
+    })
 }
 
 /// Refuses `DuplicateCredential`, naming both holders, when two holders

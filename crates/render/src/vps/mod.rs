@@ -212,7 +212,6 @@ fn files(
     let id = &node.id;
     let NodeAddress::Public(vps4) = site.address;
     let identities = served::identities(deployment, node, secrets, guard)?;
-    let user_exits = served::user_exits(id, &identities.kept)?;
     let reach = NodeReach::of(deployment)?;
     let policy = deployment.policy();
     let xray = xray::config(&xray::XrayInput {
@@ -221,7 +220,7 @@ fn files(
         private_key: secrets.reality_private(id)?,
         kept: &identities.kept,
         served: &identities.served,
-        user_exits: &user_exits,
+        user_exits: &identities.user_exits,
         reach: &reach,
         policy,
     })?;

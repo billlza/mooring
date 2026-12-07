@@ -17,8 +17,8 @@ use mooring_keys::credentials;
 use mooring_model::ids::MAX_LABEL_CHARS;
 use mooring_model::{
     AgreementRecord, AgreementVersion, Bookkeeping, CalendarDate, Capability, ClientLine,
-    ClientProfile, Deployment, DeploymentParts, LocalLabel, ModelError, NodeId, StateV4,
-    SuspendReason, User, UserId, UserPolicy, UserStatus,
+    ClientProfile, DeploymentParts, LocalLabel, ModelError, NodeId, StateV4, SuspendReason, User,
+    UserId, UserPolicy, UserStatus,
 };
 use mooring_store::{Store, StoreError, read_snapshot, update_config_with_secrets};
 
@@ -167,10 +167,7 @@ pub(crate) fn add(
         format!("credentials on {nodes}")
     };
     let spares = if takes_spare {
-        format!(
-            "a spare user, {} left",
-            deployment.spares().len().saturating_sub(1)
-        )
+        format!("a spare user, {} left", new.remaining_spares)
     } else {
         "no spare user was ready; the nightly apply job draws them in its window".to_owned()
     };
@@ -254,53 +251,6 @@ pub(crate) fn alias(env: &Env<'_>, out: &mut dyn Write, user: &UserId) -> Result
         .as_bytes(),
     )
     .map_err(output)
-}
-
-/// The most ids `user add` draws for a user whose source address inside
-/// the nodes no user has (design §11.8): with 131,070 addresses and a few
-/// users, a working random source needs a second draw about once in tens
-/// of thousands of users.
-const USER_ID_DRAWS: usize = 16;
-
-/// A random user id whose source address inside the nodes
-/// ([`mooring_agent_proto::user_source`]) no user of `deployment` has,
-/// whatever their status, so the renderer never meets two served users
-/// sharing one (`UserSourceCollision`).
-pub(crate) fn fresh_user_id(
-    deployment: &Deployment,
-    pending: &[mooring_model::SpareUser],
-) -> Result<UserId, LocalError> {
-    fresh_user_id_from(deployment, pending, || {
-        credentials::user_id().map_err(LocalError::Keys)
-    })
-}
-
-/// Draw an id whose routed source is free across existing users, reserved
-/// spares and the other spares drawn in the same uncommitted top-up.
-pub(crate) fn fresh_user_id_from(
-    deployment: &Deployment,
-    pending: &[mooring_model::SpareUser],
-    mut draw: impl FnMut() -> Result<UserId, LocalError>,
-) -> Result<UserId, LocalError> {
-    let source = |user: &UserId| {
-        mooring_agent_proto::OpaqueUserId::new(user.as_str())
-            .map(|opaque| mooring_agent_proto::user_source(&opaque))
-            .map_err(|_| LocalError::NoFreeUserSource)
-    };
-    let taken = deployment
-        .users()
-        .keys()
-        .chain(deployment.spares().keys())
-        .chain(pending.iter().map(|spare| &spare.id))
-        .map(source)
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    for _ in 0..USER_ID_DRAWS {
-        let id = draw()?;
-        if !taken.contains(&source(&id)?) {
-            return Ok(id);
-        }
-    }
-    Err(LocalError::NoFreeUserSource)
 }
 
 /// `user suspend <uid> --reason …`: suspends an active user, as of now, for

@@ -629,7 +629,7 @@ fn each_node_says_what_its_next_apply_does() {
     assert_eq!(lines.len(), 3, "{}", outcome.stdout);
     assert_eq!(
         lines[1],
-        "ams1: its next apply adds the user to the running Xray, with no restart"
+        "ams1: its next apply adds the user to the running Xray, with no restart for this add; a later acceptance that changes guard routing needs its own apply"
     );
 }
 
@@ -657,7 +657,7 @@ fn a_node_that_confirmed_another_build_s_bundle_carries_the_difference() {
     assert_eq!(
         lines[1..3],
         [
-            "ams1: its next apply adds the user to the running Xray, with no restart",
+            "ams1: its next apply adds the user to the running Xray, with no restart for this add; a later acceptance that changes guard routing needs its own apply",
             "lon1: its next apply also carries what this build renders differently from what it last applied: \
              if any of that needs a restart, `node apply` makes it only with `--restart`, the night's run in its window",
         ],
