@@ -126,6 +126,25 @@ pub(crate) enum LocalError {
         /// The id given.
         user: UserId,
     },
+    /// A user's status cannot change this way: suspending a user who is not
+    /// active, or resuming one who is not suspended (the model's refusal).
+    #[error("user {user}'s status cannot change this way")]
+    UserTransition {
+        /// The user.
+        user: UserId,
+        /// The model's refusal.
+        #[source]
+        source: ModelError,
+    },
+    /// Every user id drawn for a new user shared its source address inside
+    /// the nodes with an existing user (design §11.8); a working random
+    /// source never comes close.
+    #[error("no user id drawn has a source address of its own; the random source is failing")]
+    NoFreeUserSource,
+    /// The Mac's copy of the abuse records cannot be read, merged or
+    /// written.
+    #[error("the abuse records on this Mac cannot be kept")]
+    AbuseRecords(#[source] mooring_daemon_core::abuse::AbuseRecordsError),
     /// The export's file already exists; an export never overwrites one.
     #[error("{} already exists; an export never overwrites a file", path.display())]
     ExportExists {
@@ -1186,6 +1205,21 @@ pub(crate) enum LocalError {
         /// The file.
         path: PathBuf,
     },
+    /// The node's agent speaks an older protocol than this build. A bundle
+    /// this build renders can hold what only an agent of its protocol
+    /// reads, such as the abuse guard's `watch.json` (design §11.8), so
+    /// `node apply` refuses before it uploads anything.
+    #[error(
+        "{node}'s agent speaks protocol {found}, older than this build's {needed}: upgrade it first (`mooringctl node upgrade-agent {node}`)"
+    )]
+    AgentOlderThanBuild {
+        /// The node.
+        node: NodeId,
+        /// The protocol the node's `Hello` names.
+        found: u32,
+        /// This build's protocol.
+        needed: u32,
+    },
     /// After a confirmed activation the node's `Hello` names another agent
     /// than the one activated.
     #[error("{node} runs agent {found} after the confirm, not {expected}")]
@@ -1304,21 +1338,6 @@ pub(crate) enum LocalError {
         generation: u64,
         /// What would restart.
         needs: BTreeSet<RestartNeed>,
-    },
-    /// The node's agent speaks a protocol older than the one whose `Apply`
-    /// says what it may restart (design §13.6); nothing was uploaded.
-    #[error(
-        "{node}'s agent speaks protocol {protocol}, which cannot be told what an apply may restart \
-         (protocol {required}): upgrade it first, with `mooringctl node upgrade-agent {node}`; \
-         nothing was uploaded or applied"
-    )]
-    AgentProtocolTooOld {
-        /// The node.
-        node: NodeId,
-        /// The protocol its agent speaks.
-        protocol: u32,
-        /// The protocol `Apply` needs.
-        required: u32,
     },
     /// The transaction was reverted by a `Rollback`.
     #[error("the transaction for generation {generation} was rolled back")]

@@ -22,11 +22,17 @@ const CLIENT_INBOUNDS: [(usize, &str, &str); 2] =
     [(0, "reality-in", "reality"), (1, "hy2-loop-in", "hy2")];
 
 fn file(fixture: &Fixture, deployment: &Deployment, node: &NodeId, file: ManagedFile) -> Vec<u8> {
-    bundle(deployment, node, &fixture.secrets, &engines())
-        .unwrap()
-        .file(file)
-        .expose_bytes()
-        .to_vec()
+    bundle(
+        deployment,
+        node,
+        &fixture.secrets,
+        &engines(),
+        mooring_model::AbuseGuardAgreement::SHIPPED,
+    )
+    .unwrap()
+    .file(file)
+    .expose_bytes()
+    .to_vec()
 }
 
 /// Checks that `after` renders every node of `before` as the agent's

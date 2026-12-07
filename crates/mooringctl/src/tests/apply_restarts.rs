@@ -76,9 +76,10 @@ fn an_agent_that_cannot_be_told_what_it_may_restart_is_refused() {
     assert_eq!(outcome.code, EXIT_LOCAL);
     assert_eq!(
         outcome.stderr,
-        "mooringctl: lon1's agent speaks protocol 2, which cannot be told what an apply may \
-         restart (protocol 3): upgrade it first, with `mooringctl node upgrade-agent lon1`; \
-         nothing was uploaded or applied\n"
+        format!(
+            "mooringctl: lon1's agent speaks protocol 2, older than this build's {}: upgrade it first (`mooringctl node upgrade-agent lon1`)\n",
+            mooring_agent_proto::PROTOCOL
+        )
     );
     assert_eq!(harness.nodes.seen.borrow().len(), 1);
     assert_eq!(state_bytes(&harness), before);

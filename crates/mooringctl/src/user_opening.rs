@@ -46,8 +46,12 @@ enum NextApply {
 impl NextApply {
     const fn words(self) -> &'static str {
         match self {
-            Self::AddsLive => "adds the user to the running Xray, with no restart",
-            Self::KeptUnpaid => "keeps the unpaid user unserved, with no restart",
+            Self::AddsLive => {
+                "adds the user to the running Xray, with no restart for this add; a later acceptance that changes guard routing needs its own apply"
+            }
+            Self::KeptUnpaid => {
+                "keeps the unpaid user unserved, with no restart for this add; a later acceptance that changes guard routing needs its own apply"
+            }
             Self::Fresh => {
                 "needs a restart, since the user's credentials there are new: `node apply` makes it only with `--restart`, the night's run in its window"
             }

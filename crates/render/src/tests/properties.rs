@@ -22,7 +22,7 @@ use crate::tests::invariants::{
     exit_of, hy2_of, is_node_deny, is_probe_allow, is_special_deny, position, xray_of,
 };
 use crate::tests::support::{
-    add_spare, add_user, big, edit, engines, mac_exit, mac_prober, node, vps,
+    GUARD_OPEN, add_spare, add_user, big, edit, engines, mac_exit, mac_prober, node, vps,
 };
 use crate::vps::hy2::{Hy2Rule, LoopTag};
 use crate::vps::served::Identity;
@@ -147,7 +147,7 @@ proptest! {
                     let named = text.expose_text().contains(user.as_str());
                     prop_assert_eq!(
                         named,
-                        is_kept && file == ManagedFile::Hy2Config,
+                        is_kept && matches!(file, ManagedFile::Hy2Config | ManagedFile::XrayConfig),
                         "{} in {:?}",
                         user,
                         file
@@ -175,7 +175,8 @@ proptest! {
             let xray = xray_of(&fixture, id);
             let outbounds: Vec<XrayOutbound> = xray.outbounds.into();
             prop_assert_eq!(outbounds[0], XrayOutbound::Deny);
-            prop_assert_eq!(outbounds.len(), if camo_forward { 4 } else { 2 });
+            let users = crate::tests::invariants::served_sources(&fixture, id).len();
+            prop_assert_eq!(outbounds.len(), users + if camo_forward { 4 } else { 2 });
             prop_assert_eq!(xray.inbounds.camo.is_some(), camo_forward);
             let rules = &xray.routing.rules;
             let allow = position(rules, is_probe_allow);
@@ -343,8 +344,14 @@ fn the_bundle_digest_is_deterministic_and_binds_file_boundaries() {
     let fixture = mooring_fixtures::two_nodes_three_users().unwrap();
     let id = node("lon1");
     let first = vps(&fixture, &id);
-    let second =
-        crate::vps::bundle(&fixture.deployment, &id, &fixture.secrets, &engines()).unwrap();
+    let second = crate::vps::bundle(
+        &fixture.deployment,
+        &id,
+        &fixture.secrets,
+        &engines(),
+        GUARD_OPEN,
+    )
+    .unwrap();
     assert_eq!(first, second);
     assert_eq!(first.digest(), second.digest());
     // Two bundles whose files differ only in where one file ends and the
@@ -366,7 +373,14 @@ fn the_bundle_digest_is_deterministic_and_binds_file_boundaries() {
     // Engines and the architecture are part of the digest.
     let mut other = engines();
     other.amd64.geoip = other.arm64.geoip;
-    let changed = crate::vps::bundle(&fixture.deployment, &id, &fixture.secrets, &other).unwrap();
+    let changed = crate::vps::bundle(
+        &fixture.deployment,
+        &id,
+        &fixture.secrets,
+        &other,
+        GUARD_OPEN,
+    )
+    .unwrap();
     assert_ne!(changed.digest(), first.digest());
     for file in ManagedFile::ALL {
         assert_eq!(changed.file(*file), first.file(*file));

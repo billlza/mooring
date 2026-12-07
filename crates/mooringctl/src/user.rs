@@ -17,16 +17,17 @@ use mooring_keys::credentials;
 use mooring_model::ids::MAX_LABEL_CHARS;
 use mooring_model::{
     AgreementRecord, AgreementVersion, Bookkeeping, CalendarDate, Capability, ClientLine,
-    ClientProfile, LocalLabel, ModelError, NodeId, SuspendReason, User, UserId, UserPolicy,
-    UserStatus,
+    ClientProfile, DeploymentParts, LocalLabel, ModelError, NodeId, StateV4, SuspendReason, User,
+    UserId, UserPolicy, UserStatus,
 };
-use mooring_store::{Store, read_snapshot, update_config_with_secrets};
+use mooring_store::{Store, StoreError, read_snapshot, update_config_with_secrets};
 
 use crate::app::{Env, support_dir};
+use crate::cli::SuspendArg;
 use crate::error::{CommandError, LocalError};
 use crate::export_file;
 use crate::prompt::{Console, Line};
-use crate::state::{load, model_change, output, state_change, store_failure};
+use crate::state::{load, model_change, output, refused_change, state_change, store_failure};
 use crate::{user_opening, user_spares};
 
 /// The most bytes read for a label: [`MAX_LABEL_CHARS`] characters of at
@@ -84,6 +85,7 @@ pub(crate) enum Start {
 /// ([`user_opening::lines`]), decided before the add: a deployment whose
 /// secrets cannot be read or that cannot be rendered refuses it, with
 /// nothing written.
+/// When agreement acceptance changes the guard routes, the nodes also need those routes applied.
 pub(crate) fn add(
     env: &mut Env<'_>,
     out: &mut dyn Write,
@@ -165,18 +167,15 @@ pub(crate) fn add(
         format!("credentials on {nodes}")
     };
     let spares = if takes_spare {
-        format!(
-            "a spare user, {} left",
-            deployment.spares().len().saturating_sub(1)
-        )
+        format!("a spare user, {} left", new.remaining_spares)
     } else {
         "no spare user was ready; the nightly apply job draws them in its window".to_owned()
     };
     let (unpaid, next) = match start {
-        Start::Active => ("", "then `user agree` and `user export`"),
+        Start::Active => ("", "then `user export`"),
         Start::Unpaid => (
             "; suspended until paid (its expiry is the time it was added)",
-            "then `user agree`; after payment the next hourly apply can resume the user and their profile can be exported",
+            "after payment the next hourly apply can resume the user and their profile can be exported",
         ),
     };
     let mut lines = vec![format!(
@@ -185,7 +184,7 @@ pub(crate) fn add(
     )];
     lines.extend(openings);
     lines.push(format!(
-        "next: `mooringctl user alias {id}`, then `node apply` each of those nodes, {next}"
+        "next: `mooringctl user alias {id}`, then `user agree`, then `node apply` each of those nodes, {next}"
     ));
     // The user is added. Keychain items its change left behind, a taken
     // spare's on a retiring node, are the failure to report, whatever
@@ -254,11 +253,92 @@ pub(crate) fn alias(env: &Env<'_>, out: &mut dyn Write, user: &UserId) -> Result
     .map_err(output)
 }
 
+/// `user suspend <uid> --reason …`: suspends an active user, as of now, for
+/// an abuse review or another reason of the operator's (design §7, §11.8).
+/// A configuration change: every node the user holds needs `node apply`.
+pub(crate) fn suspend(
+    env: &Env<'_>,
+    out: &mut dyn Write,
+    user: &UserId,
+    reason: SuspendArg,
+) -> Result<(), CommandError> {
+    let store = Store::new(support_dir(env)?);
+    let state = load(&store)?;
+    let now = (env.clock)()?;
+    let reason = match reason {
+        SuspendArg::AbuseReview => SuspendReason::AbuseReview,
+        SuspendArg::Operator => SuspendReason::Operator,
+    };
+    change_status(&store, &state, user, |found| found.suspend(reason, now))?;
+    writeln!(
+        out,
+        "user {user} is suspended ({}); every node it holds needs `node apply` before it is served no more",
+        match reason {
+            SuspendReason::AbuseReview => "abuse review",
+            _ => "operator",
+        }
+    )
+    .map_err(output)
+}
+
+/// `user resume <uid>`: resumes a suspended user, within the cap. A
+/// configuration change: every node the user holds needs `node apply`.
+pub(crate) fn resume(
+    env: &Env<'_>,
+    out: &mut dyn Write,
+    user: &UserId,
+) -> Result<(), CommandError> {
+    let store = Store::new(support_dir(env)?);
+    let state = load(&store)?;
+    change_status(&store, &state, user, User::resume)?;
+    writeln!(
+        out,
+        "user {user} is active; every node it holds needs `node apply` before it is served again"
+    )
+    .map_err(output)
+}
+
+/// Applies a status transition of the model's to `user`, as one
+/// configuration change; the model's refusal is
+/// [`LocalError::UserTransition`], and the cap's is the store's.
+fn change_status(
+    store: &Store,
+    state: &StateV4,
+    user: &UserId,
+    transition: impl Fn(&mut User) -> Result<(), ModelError>,
+) -> Result<(), CommandError> {
+    if !state.deployment.users().contains_key(user) {
+        return Err(LocalError::UnknownUser { user: user.clone() }.into());
+    }
+    store
+        .update_config(state.deployment.config_generation(), |mut parts| {
+            for candidate in &mut parts.users {
+                if candidate.id == *user {
+                    transition(candidate).map_err(|source| LocalError::UserTransition {
+                        user: user.clone(),
+                        source,
+                    })?;
+                }
+            }
+            Ok(parts)
+        })
+        .map_err(refused_change)?;
+    Ok(())
+}
+
 /// `user agree <uid>`: records that `user` accepted
-/// [`AgreementVersion::CURRENT`] on today's UTC date, as the bookkeeping
-/// record `AgreementRecorded` (design §7), which keeps the configuration
-/// generation. The store refuses a revoking or revoked user, an older
-/// revision and an unknown user, and then changes nothing.
+/// [`AgreementVersion::CURRENT`] on today's UTC date (design §7).
+///
+/// An acceptance that changes no bundle is the bookkeeping record
+/// `AgreementRecorded`, which keeps the configuration generation: no node
+/// needs an apply. One that brings a served user under the abuse guard
+/// (`env.abuse_guard`, design §11.8) changes every bundle that serves the
+/// user, so it is a configuration change: the generation is bumped, and
+/// each node the user holds covers them from its next `node apply`. A
+/// suspended identity may already be held in a start-time routing file.
+/// Its first covered acceptance stages its route without admitting it (`AbuseGuardAgreement::acceptance_changes_bundles`). Either way the
+/// store refuses a revoking or revoked user, an older revision and an
+/// unknown user, and then changes nothing.
 pub(crate) fn agree(env: &Env<'_>, out: &mut dyn Write, user: &UserId) -> Result<(), CommandError> {
     let store = Store::new(support_dir(env)?);
     let state = load(&store)?;
@@ -267,26 +347,42 @@ pub(crate) fn agree(env: &Env<'_>, out: &mut dyn Write, user: &UserId) -> Result
         version: AgreementVersion::CURRENT,
         accepted_on: today,
     };
-    let before = state
-        .deployment
-        .users()
-        .get(user)
-        .and_then(|record| record.agreement);
-    store
-        .record(
-            state.deployment.config_generation(),
-            Bookkeeping::AgreementRecorded {
-                user: user.clone(),
-                record: offered,
-            },
-        )
-        .map_err(store_failure)?;
+    let guard = env.abuse_guard;
+    let found = state.deployment.users().get(user);
+    let before = found.and_then(|record| record.agreement);
+    // An unknown user takes the record's path, where the store refuses it.
+    let starts_guard =
+        found.is_some_and(|found| guard.acceptance_changes_bundles(found, offered.version));
+    if starts_guard {
+        store
+            .update_config(state.deployment.config_generation(), |mut parts| {
+                accept_in(&mut parts, user, offered)
+                    .map_err(|source| store_failure(StoreError::InvalidChange { source }))?;
+                Ok(parts)
+            })
+            .map_err(refused_change)?;
+    } else {
+        store
+            .record(
+                state.deployment.config_generation(),
+                Bookkeeping::AgreementRecorded {
+                    user: user.clone(),
+                    record: offered,
+                    guard,
+                },
+            )
+            .map_err(store_failure)?;
+    }
     // The model keeps a record of the same revision with its first day
-    // (`Bookkeeping::AgreementRecorded`); the tests hold the two together.
+    // (`User::accept_agreement`); the tests hold the two together.
     let line = match before {
         Some(existing) if existing.version == offered.version => format!(
             "kept: user {user} already accepted agreement revision {} on {}\n",
             existing.version, existing.accepted_on
+        ),
+        Some(_) | None if starts_guard => format!(
+            "recorded: user {user} accepted agreement revision {} on {} (UTC), which states the abuse guard; every node it holds needs `node apply` before the guard covers it\n",
+            offered.version, offered.accepted_on
         ),
         Some(_) | None => format!(
             "recorded: user {user} accepted agreement revision {} on {} (UTC); no node apply is needed\n",
@@ -294,6 +390,22 @@ pub(crate) fn agree(env: &Env<'_>, out: &mut dyn Write, user: &UserId) -> Result
         ),
     };
     out.write_all(line.as_bytes()).map_err(output)
+}
+
+/// Records `user`'s acceptance of `record` in `parts` by the model's rule
+/// (`User::accept_agreement`); a user the parts do not hold is
+/// `UnknownUser`.
+fn accept_in(
+    parts: &mut DeploymentParts,
+    user: &UserId,
+    record: AgreementRecord,
+) -> Result<(), ModelError> {
+    parts
+        .users
+        .iter_mut()
+        .find(|candidate| candidate.id == *user)
+        .ok_or_else(|| ModelError::UnknownUser { id: user.clone() })?
+        .accept_agreement(record)
 }
 
 /// `user export <uid> [--format singbox|clash] --out <path>` (design §9.4):

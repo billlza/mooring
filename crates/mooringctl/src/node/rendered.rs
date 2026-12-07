@@ -25,6 +25,7 @@ use crate::node::engines::pinned_catalog;
 /// What the bundles are rendered from: the deployment's secrets and the
 /// engines this build pins.
 pub(crate) struct Renders {
+    guard: mooring_model::AbuseGuardAgreement,
     secrets: SecretSnapshot,
     engines: EngineCatalog,
 }
@@ -51,7 +52,11 @@ impl Renders {
             .map_err(Unreadable::Secrets)?;
         let engines = pinned_catalog(&support.join(ENGINES_DIRECTORY), env.engine_pins)
             .map_err(Unreadable::Engines)?;
-        Ok(Self { secrets, engines })
+        Ok(Self {
+            secrets,
+            engines,
+            guard: env.abuse_guard,
+        })
     }
 
     /// Whether `applied`, what `node` confirmed, is the bundle this build
@@ -65,7 +70,7 @@ impl Renders {
         node: &NodeId,
         applied: &AppliedConfig,
     ) -> Result<bool, RenderError> {
-        bundle(deployment, node, &self.secrets, &self.engines)
+        bundle(deployment, node, &self.secrets, &self.engines, self.guard)
             .map(|bundle| bundle.digest() == applied.digest)
     }
 }

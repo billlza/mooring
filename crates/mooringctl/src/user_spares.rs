@@ -16,6 +16,68 @@ use mooring_model::{Deployment, NodeId, SPARE_USERS, SpareUser, UserId, UserNode
 
 use crate::error::LocalError;
 
+/// The most ids `user add` draws for a user whose source address inside
+/// the nodes no user has (design §11.8): with 131,070 addresses and a few
+/// users, a working random source needs a second draw about once in tens
+/// of thousands of users.
+const USER_ID_DRAWS: usize = 16;
+
+/// A random user id whose source address inside the nodes
+/// ([`mooring_agent_proto::user_source`]) no user of `deployment` has,
+/// whatever their status, so the renderer never meets two served users
+/// sharing one (`UserSourceCollision`).
+fn fresh_user_id(deployment: &Deployment, pending: &[SpareUser]) -> Result<UserId, LocalError> {
+    fresh_user_id_from(deployment, pending, || {
+        credentials::user_id().map_err(LocalError::Keys)
+    })
+}
+
+/// Draw an id whose routed source is free across existing users, reserved
+/// spares and the other spares drawn in the same uncommitted top-up.
+pub(crate) fn fresh_user_id_from(
+    deployment: &Deployment,
+    pending: &[SpareUser],
+    mut draw: impl FnMut() -> Result<UserId, LocalError>,
+) -> Result<UserId, LocalError> {
+    let taken = deployment
+        .users()
+        .keys()
+        .chain(deployment.spares().keys())
+        .chain(pending.iter().map(|spare| &spare.id))
+        .map(source)
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    for _ in 0..USER_ID_DRAWS {
+        let id = draw()?;
+        if !deployment.forgotten().contains_key(&id) && !taken.contains(&source(&id)?) {
+            return Ok(id);
+        }
+    }
+    Err(LocalError::NoFreeUserSource)
+}
+
+fn source(user: &UserId) -> Result<std::net::Ipv4Addr, LocalError> {
+    mooring_agent_proto::OpaqueUserId::new(user.as_str())
+        .map(|opaque| mooring_agent_proto::user_source(&opaque))
+        .map_err(|_| LocalError::NoFreeUserSource)
+}
+
+/// Spares drawn by versions before per-user source addresses may collide.
+/// Keep the lowest usable ID, leaving every assigned user's identity intact.
+fn usable_spares(deployment: &Deployment) -> Result<Vec<&SpareUser>, LocalError> {
+    let mut taken = deployment
+        .users()
+        .keys()
+        .map(source)
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let mut spares = Vec::new();
+    for spare in deployment.spares().values() {
+        if taken.insert(source(&spare.id)?) {
+            spares.push(spare);
+        }
+    }
+    Ok(spares)
+}
+
 /// The nodes a new identity gets credentials on: every node planned,
 /// adopted or applied, none retiring. `user add` has always given a user
 /// credentials on exactly these, so that the user holds every node it can
@@ -68,6 +130,8 @@ pub(crate) struct NewUser {
     pub(crate) id: UserId,
     /// Whether it takes the spare with its id.
     pub(crate) takes_spare: bool,
+    /// Number of distinct, usable spares left after this selection.
+    pub(crate) remaining_spares: usize,
     /// Its credentials on each eligible node.
     pub(crate) per_node: BTreeMap<NodeId, UserNodePublic>,
     /// The secrets minted for it: on every node without a spare, else on
@@ -84,14 +148,16 @@ pub(crate) struct NewUser {
 /// spare's credentials on a node no longer eligible (one retiring) are left
 /// out, so the store deletes them.
 pub(crate) fn new_user(deployment: &Deployment) -> Result<NewUser, LocalError> {
-    let spare = deployment.spares().values().next();
+    let available = usable_spares(deployment)?;
+    let spare = available.first().copied();
     let id = match spare {
         Some(spare) => spare.id.clone(),
-        None => credentials::user_id().map_err(LocalError::Keys)?,
+        None => fresh_user_id(deployment, &[])?,
     };
     let mut new = NewUser {
         id,
         takes_spare: spare.is_some(),
+        remaining_spares: available.len().saturating_sub(1),
         per_node: BTreeMap::new(),
         secrets: Vec::new(),
         fresh: BTreeSet::new(),
@@ -149,7 +215,7 @@ pub(crate) fn top_up(deployment: &Deployment) -> Result<Option<TopUp>, LocalErro
     };
     let mut spares = Vec::new();
     let mut credentials_given = 0;
-    for spare in deployment.spares().values() {
+    for spare in usable_spares(deployment)? {
         let mut spare = spare.clone();
         credentials_given += give(&mut spare)?;
         spares.push(spare);
@@ -157,7 +223,7 @@ pub(crate) fn top_up(deployment: &Deployment) -> Result<Option<TopUp>, LocalErro
     let mut drawn = 0;
     while spares.len() < SPARE_USERS {
         let mut spare = SpareUser {
-            id: credentials::user_id().map_err(LocalError::Keys)?,
+            id: fresh_user_id(deployment, &spares)?,
             per_node: BTreeMap::new(),
         };
         give(&mut spare)?;
