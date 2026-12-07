@@ -188,8 +188,9 @@ pub use latch::{LATCH_FILE, clear_latch, read_latch, write_latch};
 pub use migrate::migrate;
 pub use ordered::{record_with_secrets, update_config_with_secrets};
 pub use payments::{
-    PAYMENT_LEDGER_FILE, PAYMENT_PULL_FILE, PAYMENTS_DIRECTORY, read_payment_ledger,
-    read_payment_pull, update_payment_pull, write_payment_ledger,
+    PAYMENT_LEDGER_FILE, PAYMENT_PULL_FILE, PAYMENTS_DIRECTORY, read_payment_coverage,
+    read_payment_ledger, read_payment_pull, update_payment_pull, write_payment_coverage,
+    write_payment_ledger,
 };
 pub use pending_applies::{PENDING_APPLIES_FILE, read_pending_applies, write_pending_applies};
 pub use radio_history::{
