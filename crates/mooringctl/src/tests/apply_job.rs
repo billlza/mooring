@@ -813,9 +813,9 @@ fn a_node_failing_on_a_users_secret_is_reported_naming_no_user() {
     let failed = "apply failed: reading the deployment's secrets from the keychain failed: \
                   secret user/<user>/lon1/vless-uuid is missing";
     assert!(
-        outcome
-            .stdout
-            .starts_with(&format!("spare users: 3 ready\nams1: {failed}\nlon1: {failed}\n")),
+        outcome.stdout.starts_with(&format!(
+            "spare users: 3 ready\nams1: {failed}\nlon1: {failed}\n"
+        )),
         "{}",
         outcome.stdout
     );
