@@ -154,7 +154,8 @@ fn no_sensitive_leaf_reaches_the_status_its_encodings_the_capture_or_an_error() 
             value["sms"].as_object_mut().unwrap().remove("unreadMsgs");
         }),
         broken(&|value| value["wifi"]["enabled"] = json!("yes")),
-        broken(&|value| value["wifi"]["status"] = json!("On")),
+        broken(&|value| value["power"]["PMState"] = json!("Unsupported")),
+        broken(&|value| value["wifi"]["status"] = json!([])),
         broken(&|value| value["session"]["userRole"] = json!("Guest")),
         broken(&|value| value["general"]["model"] = json!("MR6400")),
         broken(&|value| value["sim"]["SPN"] = json!("356938035643809")),

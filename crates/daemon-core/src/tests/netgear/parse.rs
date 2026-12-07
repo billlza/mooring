@@ -459,6 +459,43 @@ fn a_disconnected_m7_reads_no_other_radio_leaf() {
     );
 }
 
+#[test]
+fn hotspot_ap_states_leave_independent_router_measurements_available() {
+    for (path, field) in [
+        ("/wifi/status", "main"),
+        ("/wifi/guest/status", "guest"),
+        ("/wifi/aux/status", "aux"),
+    ] {
+        for (raw, decoded) in [("Off", "off"), ("On", "on"), ("Transition", "unrecognized")] {
+            let body = edited(|doc| {
+                doc["wifi"]["enabled"] = json!(true);
+                *doc.pointer_mut(path).unwrap() = json!(raw);
+                doc["wifi"]["clientCount"] = json!(1);
+            });
+            let status = parse(&body).unwrap();
+            assert_eq!(
+                serde_json::to_value(&status).unwrap()["wifi"][field],
+                decoded
+            );
+            assert_eq!(status.parts().wifi.clients, 1);
+            assert_eq!(
+                status.parts().counters,
+                parse(FIXTURE).unwrap().parts().counters
+            );
+            assert!(
+                status
+                    .advisories()
+                    .contains(&crate::router::RouterAdvisory::WifiRadioOn)
+            );
+            assert!(
+                !serde_json::to_string(&status)
+                    .unwrap()
+                    .contains("Transition")
+            );
+        }
+    }
+}
+
 /// Every device enumeration accepts exactly the values the M7 has been
 /// seen to report (the M2a capture, and the later captures M2.md records);
 /// any other spelling, in another case too, is `UnknownValue` naming the
@@ -466,10 +503,7 @@ fn a_disconnected_m7_reads_no_other_radio_leaf() {
 #[test]
 fn unknown_enum_values_name_the_path_not_the_value() {
     use NetgearLeaf as L;
-    let cases: [(NetgearLeaf, &str, &[&str]); 11] = [
-        (L::WifiStatus, "Off", &["On", "off", "OFF"]),
-        (L::WifiGuestStatus, "Off", &["On"]),
-        (L::WifiAuxStatus, "Off", &["On"]),
+    let cases: [(NetgearLeaf, &str, &[&str]); 8] = [
         (
             L::WwanDataService,
             "5GSUB6",
@@ -1250,7 +1284,7 @@ fn every_field_fault_kind_is_produced() {
         ),
         (
             FieldFaultKind::UnknownValue,
-            parse(&with(&pointer(L::WifiStatus, 0), json!("On"))).unwrap_err(),
+            parse(&with(&pointer(L::PowerState, 0), json!("Other"))).unwrap_err(),
         ),
         (
             FieldFaultKind::InvalidText,

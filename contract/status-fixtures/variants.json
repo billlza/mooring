@@ -767,7 +767,9 @@
     "no_source"
   ],
   "wifi_ap_status": [
-    "off"
+    "off",
+    "on",
+    "unrecognized"
   ],
   "lte_bandwidth": [
     "mhz3",

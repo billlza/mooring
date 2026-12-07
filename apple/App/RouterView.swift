@@ -215,12 +215,12 @@ struct RouterStatusForm: View {
             }
             Section("Wi-Fi and settings") {
                 flag("Wi-Fi radio", on: status.wifi.enabled)
-                LabeledContent("Access points") {
+                LabeledContent("Access points reported by M7") {
                     Text(
-                        "main \(status.wifi.main.wire), guest \(status.wifi.guest.wire), aux \(status.wifi.aux.wire)"
+                        "main \(status.wifi.main.displayName), guest \(status.wifi.guest.displayName), aux \(status.wifi.aux.displayName)"
                     )
                 }
-                LabeledContent("Wi-Fi clients", value: "\(status.wifi.clients)")
+                LabeledContent("Wi-Fi clients reported by M7", value: "\(status.wifi.clients)")
                 flag("Wi-Fi offload", on: status.settings.wifiOffload)
                 flag("Ethernet offload", on: status.settings.ethernetOffload)
                 flag("UPnP", on: status.settings.upnp)
@@ -383,6 +383,12 @@ extension RouterUnavailableReason {
 func spanText(_ seconds: UInt64) -> Text {
     let (days, clock) = Readings.span(seconds)
     return Text("\(days) d \(clock)")
+}
+
+private extension WifiApStatus {
+    var displayName: String {
+        self == .unrecognized ? String(localized: "Unrecognized firmware state") : wire
+    }
 }
 
 extension RouterAdvisory {

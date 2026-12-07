@@ -9,6 +9,26 @@ import Testing
 @testable import MooringKit
 
 @Suite struct ConsoleDecodingTests {
+    @Test func hotspotStatesKeepTheDeployedStatusAndCountersVisible() throws {
+        let document = try #require(try Fixtures.json(Fixtures.console("deployed")) as? [String: Any])
+        var deployment = try #require(document["deployed"] as? [String: Any])
+        let panel = try #require(deployment["router"] as? [String: Any])
+        var available = try #require(panel["available"] as? [String: Any])
+        var router = try #require(available["status"] as? [String: Any])
+        router["wifi"] = ["enabled": true, "main": "on", "guest": "unrecognized", "aux": "off", "clients": 0] as [String: Any]
+        available["status"] = router
+        deployment["router"] = ["available": available]
+        deployment["advisories"] = ["wifi_radio_on"]
+        let data = try JSONSerialization.data(withJSONObject: ["deployed": deployment])
+        let decoded = try #require(try ConsoleStatus.decode(line: data).deployed)
+        guard case .available(_, let status) = decoded.router, case .serving = decoded.exit.state else {
+            Issue.record("missing router or serving exit")
+            return
+        }
+        #expect(status.wifi.enabled && status.wifi.main == .on && status.wifi.guest == .unrecognized)
+        #expect(status.counters.rxBytes == 81_000_000_000 && status.counters.txBytes == 16_412_311_040)
+    }
+
     @Test func theUndeployedDocumentReadsAsTheRustBuilderMadeIt() throws {
         let status = try ConsoleStatus.decode(line: try Fixtures.console("no-deployment"))
         guard case .noDeployment(let undeployed) = status else {

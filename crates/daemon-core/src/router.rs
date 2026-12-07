@@ -666,6 +666,10 @@ device_vocabulary! {
     pub enum WifiApStatus {
         /// `Off` (M2a).
         Off = "Off",
+        /// The access point reports `On`. The radio enable flag is independent.
+        On = "On",
+        /// Display marker for an unfamiliar, well-formed AP state. Its device text is discarded.
+        Unrecognized = "Unrecognized",
     }
 }
 

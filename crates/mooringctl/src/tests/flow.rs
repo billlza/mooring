@@ -940,21 +940,21 @@ fn edited_admin_document(edit: impl FnOnce(&mut serde_json::Value)) -> Reply {
     json(&[], &serde_json::to_vec(&document).unwrap())
 }
 
-/// A state the parser does not know (Wi-Fi on) is a malformed answer
+/// A power state the parser does not know is a malformed answer
 /// after the login: exit 8, the field named and its value not, and the
 /// unavailable reading with reason `malformed`.
 #[test]
 fn an_unknown_device_state_is_malformed() {
     let script = || {
         login_script(edited_admin_document(|document| {
-            document["wifi"]["status"] = serde_json::json!("On");
+            document["power"]["PMState"] = serde_json::json!("Unsupported");
         }))
     };
     let (outcome, received, _) = run_status(script(), None);
     assert_eq!(outcome.code, 8, "{}", outcome.stderr);
     assert_eq!(
         outcome.stderr,
-        "mooringctl: the M7's answer is malformed: router field wifi.status: not a value the MR7450 has been seen to report (the login was answered with status 302 and a Location to the start page)\n"
+        "mooringctl: the M7's answer is malformed: router field power.PMState: not a value the MR7450 has been seen to report (the login was answered with status 302 and a Location to the start page)\n"
     );
     assert_eq!(request_lines(&received), [GET, POST, GET]);
     let stub = Stub::start_for(script());
@@ -967,6 +967,34 @@ fn an_unknown_device_state_is_malformed() {
         outcome.stdout,
         "{\"unavailable\":{\"reason\":\"malformed\",\"last_polled_at\":null}}\n"
     );
+}
+
+#[test]
+fn a_logged_in_hotspot_keeps_the_cli_status_and_its_cellular_bytes() {
+    for (reported, expected) in [("On", "on"), ("Starting", "unrecognized")] {
+        let document = edited_admin_document(|body| {
+            body["wifi"]["enabled"] = serde_json::json!(true);
+            body["wifi"]["status"] = serde_json::json!(reported);
+        });
+        let stub = Stub::start_for(login_script(document));
+        let mut harness = Harness::configured(stub.port());
+        let result = harness.run(&["router", "status", "--interface", "lo0", "--json"]);
+        let requests = stub.finish();
+        assert_secrets_kept(&result, &requests);
+        assert_eq!(result.code, 0, "{}", result.stderr);
+        let decoded: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+        let status = &decoded["available"]["status"];
+        assert_eq!(status["wifi"]["main"], expected);
+        assert_eq!(status["wifi"]["enabled"], true);
+        assert_eq!(
+            status["counters"]["rx_bytes"],
+            parse_netgear_model_json(FIXTURE)
+                .unwrap()
+                .parts()
+                .counters
+                .rx_bytes
+        );
+    }
 }
 
 /// The empty SPN and web app version the M7 reported with the SMARTY SIM

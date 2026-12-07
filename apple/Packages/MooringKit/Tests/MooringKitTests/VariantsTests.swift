@@ -244,7 +244,7 @@ struct ListWithObjects: Sendable, CustomTestStringConvertible {
         #expect(PowerState.allCases.map(\.wire) == ["Online", "Standby"])
         #expect(BatteryState.allCases.map(\.wire) == ["Normal"])
         #expect(ChargeSource.allCases.map(\.wire) == ["QuickCharge", "None"])
-        #expect(WifiApStatus.allCases.map(\.wire) == ["Off"])
+        #expect(WifiApStatus.allCases.map(\.wire) == ["Off", "On", "Unrecognized"])
     }
 
     /// A band is `B` or `n` and 1 to 999 without a leading zero.
