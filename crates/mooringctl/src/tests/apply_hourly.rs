@@ -147,7 +147,7 @@ fn an_hourly_resume_the_cap_holds_back_asks_no_node() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 3,
+            "version": 4,
             "at": NOW + 3600,
             "ran": true,
             "form": "expiry_resumes",
@@ -167,6 +167,7 @@ fn an_hourly_resume_the_cap_holds_back_asks_no_node() {
             }},
             "removals": null,
             "spares": null,
+            "drift": null,
             "nodes": null
         })
     );
