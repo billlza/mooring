@@ -116,7 +116,7 @@ struct OverviewView: View {
 struct RouterGlance: View {
     let polledAt: UnixTime
     let status: RouterStatus
-    /// The settings the exit needs off that are on, as the daemon says.
+    /// Current M7 settings that warrant an operator advisory.
     let advisories: [RouterAdvisory]
 
     var body: some View {
@@ -166,11 +166,7 @@ struct RouterGlance: View {
                 }
             }
             if !advisories.isEmpty {
-                Label(
-                    "On: \(advisories.names); the exit needs these off.",
-                    systemImage: "exclamationmark.triangle.fill"
-                )
-                .foregroundStyle(.orange)
+                RouterAdvisoryNotice(advisories: advisories)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

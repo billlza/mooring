@@ -98,7 +98,8 @@ fn the_summary_names_secondary_carriers_nr_readings_charging_and_each_setting() 
         "LTE carriers B3 20MHz (primary), B7 10MHz; ",
         "; NR RSRP -95 dBm, RSRQ -11 dB, SINR 12 dB\n",
         "battery 100 %, Normal, charging, QuickCharge",
-        "the exit needs these off: Wi-Fi radio, Wi-Fi offload, Ethernet offload\n",
+        "The M7 hotspot can stay on with a wired exit. This Mac may miss data used by hotspot clients.\n",
+        "the exit needs these off: Wi-Fi offload, Ethernet offload\n",
     ] {
         assert!(text.contains(said), "{said}: {text}");
     }

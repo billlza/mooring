@@ -1723,6 +1723,16 @@
         }
       }
     },
+    "Keep %@ off on the M7.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在 M7 上关闭%@。"
+          }
+        }
+      }
+    },
     "Keep serving past the fair-use line, accepting deprioritisation": {
       "localizations": {
         "zh-Hans": {
@@ -2502,26 +2512,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "“登记时”是指上一次登记运营商地址检查或计费周期之后，第一次见到 M7 连上移动网络的那次轮询里 M7 报告的内容；守护进程把之后每次轮询的结果与它比较。守护进程只读 SIM 卡的名称和网络代码，所以同一运营商的两张卡看起来一样。"
-          }
-        }
-      }
-    },
-    "On: %@. The exit needs these off; turn them off in the M7's web interface.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已开启：%@。出口要求这些保持关闭，请在 M7 的网页管理界面里关掉。"
-          }
-        }
-      }
-    },
-    "On: %@; the exit needs these off.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已开启：%@；出口要求这些保持关闭。"
           }
         }
       }
@@ -3478,6 +3468,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "M7 无服务"
+          }
+        }
+      }
+    },
+    "The M7 hotspot can stay on with a wired exit. This Mac may miss data used by hotspot clients.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "M7 热点可与有线出口同时使用。直连热点的设备用量可能没有计入这台 Mac 的 SIM 流量表。"
           }
         }
       }

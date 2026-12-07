@@ -257,12 +257,16 @@ pub(crate) fn summary(
         },
     ));
     let advisories = status.advisories();
-    if !advisories.is_empty() {
-        let names: Vec<&str> = advisories
-            .iter()
-            .map(|advisory| advisory_name(*advisory))
-            .collect();
-        lines.push(format!("the exit needs these off: {}", names.join(", ")));
+    if advisories.contains(&RouterAdvisory::WifiRadioOn) {
+        lines.push("The M7 hotspot can stay on with a wired exit. This Mac may miss data used by hotspot clients.".to_owned());
+    }
+    let keep_off: Vec<_> = advisories
+        .into_iter()
+        .filter(|advisory| *advisory != RouterAdvisory::WifiRadioOn)
+        .map(advisory_name)
+        .collect();
+    if !keep_off.is_empty() {
+        lines.push(format!("the exit needs these off: {}", keep_off.join(", ")));
     }
     lines.push(format!("unread SMS {}", parts.unread_sms));
     let mut text = lines.join("\n");
