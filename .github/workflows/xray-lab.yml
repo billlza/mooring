@@ -18,6 +18,13 @@ on:
     paths:
       - crates/mooring-agent/src/txn/xray_users.rs
       - crates/mooring-agent/src/txn/xray_users/**
+      - crates/mooring-agent/src/tests/txn/host_accounts.rs
+      - crates/mooring-agent/src/accounts.rs
+      - crates/mooring-agent/src/layout.rs
+      - crates/agent-proto/src/profile/**
+      - crates/agent-proto/src/profile.rs
+      - contract/golden/1-node-1-user/vps-lon1-nftables.conf.snap
+      - .github/scripts/target-account-lab.sh
       - crates/mooring-agent/src/tests/txn/xray_users/**
       - crates/mooring-agent/src/accounting/stats.rs
       - crates/mooring-agent/src/host.rs
@@ -29,6 +36,13 @@ on:
     paths:
       - crates/mooring-agent/src/txn/xray_users.rs
       - crates/mooring-agent/src/txn/xray_users/**
+      - crates/mooring-agent/src/tests/txn/host_accounts.rs
+      - crates/mooring-agent/src/accounts.rs
+      - crates/mooring-agent/src/layout.rs
+      - crates/agent-proto/src/profile/**
+      - crates/agent-proto/src/profile.rs
+      - contract/golden/1-node-1-user/vps-lon1-nftables.conf.snap
+      - .github/scripts/target-account-lab.sh
       - crates/mooring-agent/src/tests/txn/xray_users/**
       - crates/mooring-agent/src/accounting/stats.rs
       - crates/mooring-agent/src/host.rs
@@ -91,3 +105,8 @@ jobs:
           cargo test -p mooring-agent --bin mooring-agent --locked --
           --ignored --exact
           tests::txn::xray_users::lab::users_opened_through_the_api_are_served_at_once_without_dropping_a_connection
+      - name: The target account under systemd and the rendered firewall
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables
+          bash .github/scripts/target-account-lab.sh
