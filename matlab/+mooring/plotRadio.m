@@ -70,9 +70,9 @@ function fig = plotRadio(samples, options)
     % space for tick marks and panel titles, using the display's font scale.
     fontPixels = get(groot, "DefaultAxesFontSize") * get(groot, "ScreenPixelsPerInch") / 72;
     position = fig.Position;
-    height = max(position(4), ceil(2.5 * fontPixels * (sum(rows) + 2)));
-    position(2) = max(1, position(2) + position(4) - height);
-    position(4) = height;
+    figureHeight = max(position(4), ceil(2.5 * fontPixels * (sum(rows) + 2)));
+    position(2) = max(1, position(2) + position(4) - figureHeight);
+    position(4) = figureHeight;
     fig.Position = position;
     tiles = tiledlayout(fig, sum(rows), 1, "TileSpacing", "compact");
     title(tiles, "Radio history, " + string(span(1), "yyyy-MM-dd HH:mm") + " to " ...
