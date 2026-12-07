@@ -87,7 +87,8 @@ jobs:
           command: addpath('matlab','matlab/tests'); renderRadioLayoutPreview('radio-layout-preview')
       - name: Check all tick labels on the rendered pages
         run: |
-          pdftotext -v
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq poppler-utils
           python3 .github/scripts/check-radio-layout.py radio-layout-preview
       - name: Keep the rendered figures for visual review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
