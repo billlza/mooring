@@ -5,7 +5,7 @@ set -euo pipefail
 
 work=$(mktemp -d)
 test_bin=$(cargo test --locked -p mooring-agent --bin mooring-agent --no-run --message-format=json |
-    jq -er 'select(.reason=="compiler-artifact" and .profile.test and .target.name=="mooring-agent") | .executable')
+    jq -ser 'map(select(.reason=="compiler-artifact" and .profile.test and .target.name=="mooring-agent")) | if length == 1 then .[0].executable else error("expected one agent test binary") end')
 sudo env MOORING_HOST_LAB="$work" "$test_bin" --ignored --exact tests::txn::host_accounts::provision_the_target_account_lab
 
 ns=mooring-target-lab
@@ -35,8 +35,9 @@ with os.fdopen(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o640), "w"
     handle.write("target measurement\n")
 try:
     pathlib.Path("/var/lib/mooring/watch/target-lab-write").write_text("unexpected write")
-except PermissionError:
-    pass
+except OSError as error:
+    if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+        raise
 else:
     raise RuntimeError("target service wrote to the watch directory")
 try:
@@ -60,5 +61,5 @@ EOF
 sudo systemctl daemon-reload
 sudo systemctl start "$unit"
 [[ $(sudo runuser -u mooring-watch -- cat /var/lib/mooring/target/reading.json) == "target measurement" ]]
-[[ $(stat -c '%a:%U:%G' /var/lib/mooring/target) == 2750:mooring-target-check:mooring ]]
+[[ $(sudo stat -c '%a:%U:%G' /var/lib/mooring/target) == 2750:mooring-target-check:mooring ]]
 sudo ip netns exec "$ns" runuser -u mooring-watch -- curl --noproxy '*' --fail --silent http://127.0.0.1:10085/ >/dev/null
