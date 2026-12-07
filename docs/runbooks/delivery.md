@@ -62,12 +62,13 @@ tmutil isexcluded <bans>
    - The user runs CFM on an Apple-silicon Mac with macOS 15 or later: CFM is arm64 only from 15.0.
    - The CFM build must be a 0.5-line release that has the mainland China direct switch (F10): CFM 0.5.0 (build 50030, tag `v0.5.0`, released 2026-10-18) or a later 0.5.x. The switch is `d828f92`; 0.5.0 is the first release with it.
    - Do not deliver a configuration to an older CFM. Without the switch, mainland sites fail, because the nodes deny `geoip:cn` and `geosite:cn` (§8.2).
+   - If the user needs the public CFM installer in person, AirDrop it from another device. Keep Wi-Fi off on the exit Mac.
 2. **Add the user.** First compare the person with the ban records (section 10): their name, and the contact they call from (FaceTime's number or Apple ID, WhatsApp's number, or Telegram's number or username). On any likeness, stop until you have checked. Then `mooringctl user add`, typing the user's label at its prompt (never as an argument, which the shell history keeps), with the client line CFM 0.5 (`Cfm05`). A user without an alias gets one with `user alias <uid>`: files are named after the alias, never the label.
    - A user who will pay at the portal and has not paid yet is added with `mooringctl user add --unpaid` (the operator's decision of 2026-11-14): suspended at expiry from the moment of the add, so no node serves them and the cap does not count them. Once the portal's payment is pulled (every 5 minutes), the apply job's next hourly firing resumes them and applies their nodes, so their nodes serve them within about an hour of paying, with no step of yours (design §9.6, §13.6). The profile bundle withholds them while they are suspended, so the portal offers them their configuration only once a bundle exported after the job resumed them is imported (section 11). Until then the console's Users screen shows them as **Suspended (expired)**, and they count among the suspended users of the console's alerts. One who never pays falls due for revocation three months after the add, as any user three months past their expiry (`revoke.md`, section 4).
    - A user you keep free and limit: once added, `mooringctl user set-quota <uid> --gb <n>` gives them `n` GB per SIM billing cycle, with a warning at 80 % and a suspension at all of it. It is a bookkeeping record: it needs no apply and changes nothing in the user's file. `console.md`, section 6, has the rest, and why such an account should buy no month at the portal.
 3. **Hand over the two documents:** [user-onboarding.md](user-onboarding.md) and [user-agreement.md](user-agreement.md).
    - Send the text from each title on. The operator notes in the comment at the top are not for users.
-   - They hold no secrets, but they describe the service, so they never cross WeChat, QQ or any other mainland-China service, encrypted or not. Hand them over in person by AirDrop (never on paper, which a search finds), or put them in an encrypted image of their own, made and sent as in section 4 with its own passphrase.
+   - They hold no secrets, but they describe the service, so they never cross WeChat, QQ or any other mainland-China service, encrypted or not. Put them in an encrypted image of their own, with its own passphrase, made as in section 4. Deliver it as in section 3 or 4.
    - Say the portal's address on a call: FaceTime Audio, WhatsApp or Telegram, the three the agreement names (its 「通话」). Never write it in a message.
 4. **Get the user's acceptance on the call.**
    - On a call (FaceTime Audio, WhatsApp or Telegram), the user says 「我已阅读并同意《Mooring 使用约定》第 N 版」, where N is the revision the build ships (`AgreementVersion::CURRENT`, now 2).
@@ -104,9 +105,13 @@ Refusals and what to do about each:
 
 ## 3. Channel A: in person
 
-- **AirDrop:** with "Contacts Only" on the user's Mac. The file lands in the user's Downloads folder.
-- **USB stick:** carry the encrypted image of section 4, never the plain file: erasing flash memory does not reliably remove a file.
+In person, too, the file goes in the encrypted image of section 4 (steps 1 to 3). Only the way its passphrase reaches the user is different.
+
+- **The image:** send it as step 4 of section 4 says, or carry it on a USB stick. Never put the plain file on a stick: erasing flash memory does not reliably remove a file.
+- **The passphrase:** say it there, once, instead of on a call, and spell it if needed. Never write it down. The user must not tick "Remember password in my keychain".
 - Watch the import happen.
+- **Not by AirDrop.** AirDrop needs the exit Mac's Wi-Fi on, and the Mac's Wi-Fi stays off (`swap-day.md`, section 0.6). Turned on, it joins by itself a network it remembers, unless that network's Auto-Join is off. A network you did not declare as your own (`exit allow-network`) takes the exit down at the next check, at most two seconds later, and every user's connections with it, until the Mac leaves that network (`ForeignNetworkAttached`, design §10.2). The Mac also joins no university network while the exit runs (design P0-2).
+- **Not by SSH either.** A session into the exit Mac would be a way in, which the design counts as total compromise (§1.2); one into the user's Mac would need it to accept remote logins. And today no network joins the two Macs: the exit Mac's one network is the M7's, whose Wi-Fi is off (design D-4).
 
 ## 4. Channel B: encrypted disk image
 
@@ -132,7 +137,7 @@ Refusals and what to do about each:
 - Screenshots, photos or QR images of an export, or of a subscription link.
 - The file's text, a subscription link or any other URI pasted into a chat, a mail or a document.
 - iMessage to a mainland-China Apple ID, for anything about the service. GCBD keeps Messages in iCloud for such accounts.
-- The plain file over the internet: AirDrop in person is the only network that carries it. The profile bundle goes to the portal's host only over an encrypted connection (section 11).
+- A plain backup file over any network, including AirDrop. Use the encrypted image for backup delivery. The profile bundle goes to the portal's host only over an encrypted connection (section 11).
 - The documents, the portal's address, an account number or any words about the service over WeChat, QQ or another mainland-China service. Messages there arrange a call and nothing else.
 
 ## 6. After import
@@ -141,7 +146,7 @@ Refusals and what to do about each:
    - The user checks that CFM's credentials dialog shows every credential stored in the Keychain vault.
    - For a file, the user then ejects the image, deletes the file and the image, empties the Trash, and deletes the message that carried the image. A file downloaded from the portal is deleted the same way.
 2. **The operator's side.**
-   - Delete the file, the image and the folder under `<exports>`. Delete the profile bundle and the snapshot on both machines once they are imported.
+   - Delete the file, the image and the folder under `<exports>`, and the image from any USB stick used for delivery. Delete the profile bundle and the snapshot on both machines once they are imported.
    - Confirm the first bytes on the node in the console's rotation tracker (§15.3).
 
 ## 7. New configurations
