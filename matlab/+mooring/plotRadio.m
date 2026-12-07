@@ -70,7 +70,7 @@ function fig = plotRadio(samples, options)
     % space for tick marks and panel titles, using the display's font scale.
     fontPixels = get(groot, "DefaultAxesFontSize") * get(groot, "ScreenPixelsPerInch") / 72;
     position = fig.Position;
-    figureHeight = max(position(4), ceil(2.5 * fontPixels * (sum(rows) + 2)));
+    figureHeight = max(position(4), ceil(3 * fontPixels * (sum(rows) + 2)));
     position(2) = max(1, position(2) + position(4) - figureHeight);
     position(4) = figureHeight;
     fig.Position = position;
