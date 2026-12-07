@@ -14,6 +14,7 @@
 //! - [`listing`]: what `portal payments` prints.
 
 pub(crate) mod command;
+mod coverage;
 pub(crate) mod curl;
 mod error;
 pub(crate) mod judge;

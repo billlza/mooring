@@ -269,37 +269,44 @@ pub(crate) fn payments(env: &Env<'_>, out: &mut dyn Write, json: bool) -> Result
 pub(crate) fn entitlements(
     support: &Path,
 ) -> Result<mooring_daemon_core::payments::Entitlements, PaymentFileError> {
-    entitlements_known(support).map(|(paid, _)| paid)
+    Ok(PaymentView::read(support)?.entitlements())
 }
 
-/// What the users' paid orders give, as [`entitlements`] reads it, and how
-/// far the pull is known to reach, for the apply job's revocations at
-/// expiry: with the pull set up (connected to a portal), the last pull that
-/// succeeded, if any; without, no payment reaches Mooring.
-pub(crate) fn entitlements_known(
-    support: &Path,
-) -> Result<
-    (
-        mooring_daemon_core::payments::Entitlements,
-        mooring_daemon_core::apply::PaymentsKnown,
-    ),
-    PaymentFileError,
-> {
-    use mooring_daemon_core::apply::PaymentsKnown;
-    let settings = settings(support)?;
-    let ledger = ledger(support)?;
-    let rehearsal = settings.as_ref().is_some_and(PullSettings::rehearsal);
-    let paid = ledger.as_ref().map_or_else(
-        mooring_daemon_core::payments::Entitlements::none,
-        |ledger| ledger.entitlements(rehearsal),
-    );
-    let known = if settings
-        .as_ref()
-        .is_some_and(|settings| settings.origin().is_some())
-    {
-        PaymentsKnown::Pulled(ledger.as_ref().and_then(PaymentLedger::pulled_at))
-    } else {
-        PaymentsKnown::NoPull
-    };
-    Ok((paid, known))
+/// A single snapshot of the ledger and its pull configuration.
+pub(crate) struct PaymentView {
+    settings: Option<PullSettings>,
+    ledger: Option<PaymentLedger>,
+}
+
+impl PaymentView {
+    pub(crate) fn read(support: &Path) -> Result<Self, PaymentFileError> {
+        Ok(Self {
+            settings: settings(support)?,
+            ledger: ledger(support)?,
+        })
+    }
+
+    pub(crate) fn entitlements(&self) -> mooring_daemon_core::payments::Entitlements {
+        let rehearsal = self.settings.as_ref().is_some_and(PullSettings::rehearsal);
+        self.ledger.as_ref().map_or_else(
+            mooring_daemon_core::payments::Entitlements::none,
+            |ledger| ledger.entitlements(rehearsal),
+        )
+    }
+
+    /// Only an irreversible expiry revocation needs a completed live page.
+    pub(crate) fn known(
+        &self,
+        support: &Path,
+    ) -> Result<mooring_daemon_core::apply::PaymentsKnown, PaymentFileError> {
+        use mooring_daemon_core::apply::PaymentsKnown;
+        let Some(settings) = self.settings.as_ref().filter(|s| s.origin().is_some()) else {
+            return Ok(PaymentsKnown::NoPull);
+        };
+        let at = match &self.ledger {
+            None => None,
+            Some(ledger) => super::coverage::covered_at(support, settings.revision(), ledger)?,
+        };
+        Ok(PaymentsKnown::Pulled(at))
+    }
 }

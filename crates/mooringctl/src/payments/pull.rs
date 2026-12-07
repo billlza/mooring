@@ -528,6 +528,18 @@ impl Puller {
         }
         notes.extend(applied.events.iter().map(describe));
         self.ledger = applied.ledger;
+        if page.livemode()
+            && !page.more()
+            && let Err(error) = super::coverage::record(
+                &self.support,
+                settings.revision(),
+                self.ledger.cursor(),
+                now,
+            )
+        {
+            self.failed(notes, format!("payment pull: the page was recorded, but its coverage receipt could not be written ({error}); automatic expiry revocation waits for a complete pull"));
+            return;
+        }
         self.retry = RETRY_FIRST;
         self.next = if page.more() {
             None

@@ -43,7 +43,7 @@ use super::report::{
 };
 use crate::collected_usage::{Usage, usage};
 use crate::daemon::chain;
-use crate::payments::command::{entitlements, entitlements_known};
+use crate::payments::command::{PaymentView, entitlements};
 
 /// Why the store refused one of the step's changes.
 #[derive(Debug, thiserror::Error)]
@@ -97,10 +97,11 @@ pub(super) fn step(
     plan: Plan,
     gate: ExpiryRevocation,
 ) -> PolicyOutcome {
-    let (paid, known) = match entitlements_known(support) {
+    let payments = match PaymentView::read(support) {
         Ok(read) => read,
         Err(error) => return refused(RefusalKind::PaymentFiles, &error),
     };
+    let paid = payments.entitlements();
     let usage = match usage(support, deployment, now) {
         Ok(usage) => usage,
         Err(fault) => return refused(RefusalKind::Usage, &fault),
@@ -110,10 +111,16 @@ pub(super) fn step(
         Usage::Behind(error) => (None, Some(chain(error))),
     };
     let planned = match plan {
-        Plan::Full => plan_policy(deployment, &paid, cycle.as_ref(), now).and_then(|policy| {
-            let revocations = unrenewed(deployment, &paid, known, now, gate)?;
-            Ok((policy, revocations))
-        }),
+        Plan::Full => {
+            let known = match payments.known(support) {
+                Ok(known) => known,
+                Err(error) => return refused(RefusalKind::PaymentFiles, &error),
+            };
+            plan_policy(deployment, &paid, cycle.as_ref(), now).and_then(|policy| {
+                let revocations = unrenewed(deployment, &paid, known, now, gate)?;
+                Ok((policy, revocations))
+            })
+        }
         // A revocation cannot be undone, so an hourly firing makes none: it
         // waits for the night's run, as the suspensions do.
         Plan::ExpiryResumes => plan_expiry_resumes(deployment, &paid, cycle.as_ref(), now)

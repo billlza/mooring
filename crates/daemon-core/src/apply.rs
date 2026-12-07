@@ -481,10 +481,10 @@ pub enum PaymentsKnown {
 impl PaymentsKnown {
     /// Whether every payment made before `instant` is known: without a
     /// pull, at once; with one, once a pull succeeded at or after it.
-    fn covers(self, instant: UnixTime) -> bool {
+    fn covers(self, instant: UnixTime, now: UnixTime) -> bool {
         match self {
             Self::NoPull => true,
-            Self::Pulled(at) => at.is_some_and(|at| at >= instant),
+            Self::Pulled(at) => at.is_some_and(|at| instant <= at && at <= now),
         }
     }
 }
@@ -565,7 +565,7 @@ pub fn unrenewed(
         };
         if !gate.covers(user) {
             plan.not_covered.push(due);
-        } else if known.covers(falls_due) {
+        } else if known.covers(falls_due, now) {
             plan.revoke.push(due);
         } else {
             plan.awaiting_pull.push(due);

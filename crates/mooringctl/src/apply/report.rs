@@ -192,7 +192,7 @@ impl PolicyOutcome {
         }
         for due in &done.revocation_awaiting_pull {
             lines.push(format!(
-                "not revoked yet: {}, suspended at expiry since {}, whose service expired at {} and was not renewed in three months; that fell due at {}, and the payment pull has not succeeded since, so a renewal paid by then may not be known yet: a later run revokes it once one has",
+                "not revoked yet: {}, suspended at expiry since {}, whose service expired at {} and was not renewed in three months; that fell due at {}, and the final live payment page has not been confirmed since then; a renewal may still be on a later page",
                 due.user,
                 stamp(due.since),
                 stamp(due.expired_at),

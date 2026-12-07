@@ -535,7 +535,7 @@ fn a_revocation_at_expiry_waits_for_a_payment_pull_since_it_fell_due() {
         assert_eq!(ledger.pulled_at(), Some(at(when)));
     };
     let waiting = format!(
-        "not revoked yet: {SECOND}, suspended at expiry since 2026-07-05 20:20:00 UTC, whose service expired at 2026-07-05 19:20:00 UTC and was not renewed in three months; that fell due at 2026-10-05 19:20:00 UTC, and the payment pull has not succeeded since, so a renewal paid by then may not be known yet: a later run revokes it once one has\n"
+        "not revoked yet: {SECOND}, suspended at expiry since 2026-07-05 20:20:00 UTC, whose service expired at 2026-07-05 19:20:00 UTC and was not renewed in three months; that fell due at 2026-10-05 19:20:00 UTC, and the final live payment page has not been confirmed since then; a renewal may still be on a later page\n"
     );
     // No pull yet, then one a second before the revocation fell due.
     for pulled in [None, Some(due - 1)] {
@@ -853,4 +853,94 @@ fn a_state_unreadable_after_the_applies_records_no_revocation() {
         "{}",
         log(&harness)
     );
+}
+
+#[test]
+fn a_partial_feed_cannot_revoke_a_user_whose_renewal_is_on_the_next_page() {
+    use super::payments::{connect, grant, page};
+    use crate::payments::pull::{Gate, Puller};
+    let mut harness = job(unrenewed(100));
+    harness.expiry_revocation = ExpiryRevocation::since(Some(AgreementVersion::CURRENT));
+    connect(&mut harness, 1, false, 1);
+    let due = NOW - 8 * 86_400;
+    let mut renewal = grant(2, "bbbbbbbbbbbbbbbbbbbb", SECOND);
+    renewal["paid_at"] = serde_json::json!(due - 5);
+    renewal["recorded_at"] = serde_json::json!(due - 2);
+    let pages = [
+        page(true, 0, vec![grant(1, "aaaaaaaaaaaaaaaaaaaa", THIRD)], true),
+        page(true, 1, vec![renewal], false),
+    ];
+    for (index, body) in pages.iter().enumerate() {
+        harness.portal.ok(body);
+        // A restarted daemon reads only what the previous page committed.
+        let mut puller = Puller::open(&harness.support_dir());
+        let users = store(&harness).load().unwrap().deployment.users().clone();
+        harness.with_env(|env| {
+            puller.tick(
+                env,
+                &users,
+                at(NOW - 10 + u64::try_from(index).unwrap()),
+                Gate {
+                    room: Some(std::time::Duration::from_secs(10)),
+                    network_clear: &mut || true,
+                },
+            );
+        });
+        let outcome = harness.run(&["apply", "--now", "--json"]);
+        assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+        if index == 0 {
+            assert!(matches!(
+                status(&harness, SECOND),
+                UserStatus::Suspended {
+                    reason: SuspendReason::Expired,
+                    ..
+                }
+            ));
+        } else {
+            assert_eq!(status(&harness, SECOND), UserStatus::Active);
+        }
+    }
+}
+
+#[test]
+fn an_old_ledger_and_a_different_pull_revision_cannot_prove_feed_coverage() {
+    use super::payments::{connect, page};
+    use crate::payments::pull::{Gate, Puller};
+    use std::fs;
+    let mut harness = job(unrenewed(100));
+    harness.expiry_revocation = ExpiryRevocation::since(Some(AgreementVersion::CURRENT));
+    connect(&mut harness, 1, false, 1);
+    let users = store(&harness).load().unwrap().deployment.users().clone();
+    let body = page(true, 0, Vec::new(), false);
+    harness.portal.ok(&body);
+    let mut puller = Puller::open(&harness.support_dir());
+    harness.with_env(|env| {
+        puller.tick(
+            env,
+            &users,
+            at(NOW),
+            Gate {
+                room: Some(std::time::Duration::from_secs(10)),
+                network_clear: &mut || true,
+            },
+        );
+    });
+    let receipt = harness.support_dir().join("payments/coverage.json");
+    let bytes = fs::read(&receipt).unwrap();
+    fs::remove_file(&receipt).unwrap();
+    let remains_suspended = |harness: &mut Harness| {
+        let outcome = harness.run(&["apply", "--now", "--json"]);
+        assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+        assert!(matches!(
+            status(harness, SECOND),
+            UserStatus::Suspended {
+                reason: SuspendReason::Expired,
+                ..
+            }
+        ));
+    };
+    remains_suspended(&mut harness);
+    fs::write(receipt, bytes).unwrap();
+    connect(&mut harness, 2, false, 2);
+    remains_suspended(&mut harness);
 }
