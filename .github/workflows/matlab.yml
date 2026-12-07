@@ -79,3 +79,10 @@ jobs:
           print(f"{covered} of {total} lines, {covered / total:.2%}")
           sys.exit(0 if covered >= 0.95 * total else "under 95 %")
           PY
+      - name: Save radio figure review images
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: radio-layout-${{ matrix.release }}
+          path: radio-layout-preview/*.png
+          if-no-files-found: error
+          retention-days: 14
