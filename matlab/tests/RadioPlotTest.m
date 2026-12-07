@@ -139,6 +139,27 @@ classdef RadioPlotTest < matlab.unittest.TestCase
             testCase.verifyEqual(testCase.layoutRows(found), [3; 3; 4; 2; 5]);
         end
 
+        function initialHeightSeparatesDenseCategoryLabels(testCase)
+            samples = mooring.readRadioSamples(fixtureFile("radio-samples.csv"));
+            events = mooring.readRadioEvents(fixtureFile("radio-events.csv"));
+            bands = ["B1"; "B3"; "B7"; "B20"; "n28"; "n78"];
+            attached = find(samples.service == "attached");
+            labels = string(samples.band);
+            labels(attached) = bands(1 + mod((0:numel(attached)-1)', numel(bands)));
+            samples.band = categorical(labels);
+            fig = mooring.plotRadio(samples, Events=events, Visible="off");
+            [~, found] = testCase.panels(fig);
+            drawnow;
+            for index = [3 5 6]
+                panel = found(index);
+                pixels = getpixelposition(panel);
+                count = numel(panel.YTick);
+                testCase.verifyGreaterThan(count, 1);
+                fontPixels = panel.FontSize * get(groot, "ScreenPixelsPerInch") / 72;
+                testCase.verifyGreaterThanOrEqual(pixels(4) / count, fontPixels);
+            end
+        end
+
         function onlyTheLastPanelNamesItsTimes(testCase)
             samples = mooring.readRadioSamples(fixtureFile("radio-samples.csv"));
             events = mooring.readRadioEvents(fixtureFile("radio-events.csv"));

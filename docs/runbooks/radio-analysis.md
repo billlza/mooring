@@ -74,7 +74,7 @@ mooring.plotRadio(samples, Events=events);
 Six panels over one time axis, which zoom and pan together: the signal (LTE RSRP, NR RSRP, LTE RSSI, in dBm), the quality (LTE and NR RSRQ and SINR, in dB), the band of the primary carrier, the number of secondary carriers, the service of each poll (failed, without service, on LTE, on 5G), and the events.
 
 - The times are named once, under the last panel. The panels above it have the same ticks without labels.
-- A panel of names (the bands, the services, the events) takes the height its names need: the more bands the M7 was on, the taller that panel, and the lower the others. Where names still lie over one another the window is too low for them: make it taller.
+- A panel of names (the bands, the services, the events) takes the height its names need: the more bands the M7 was on, the taller that panel, and the lower the others. The chart opens in a standalone window whose initial height accounts for the labels. If you resize or dock it, leave enough vertical space for each label.
 - A name is spelled as the table spells it (`band_changed`).
 
 ```matlab
