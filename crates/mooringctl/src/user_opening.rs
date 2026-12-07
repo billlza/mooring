@@ -12,22 +12,19 @@
 //! deployment, or one whose last apply was of another build's files or
 //! engines, carries those changes too.
 //!
-//! What runs on the node is not read here: an agent older than this
-//! build's restarts Xray for every change, and an engine that is not
-//! running is started.
+//! A restart is made only by an apply that allows it (design §13.6):
+//! `node apply` with `--restart`, or the night's run in its window. What
+//! runs on the node is not read here: a node whose Xray is not running, or
+//! whose running generation serves no `HandlerService` yet, needs a
+//! restart too, which its apply then names.
 
 use std::path::Path;
 
-use mooring_model::secret::SecretSnapshot;
-use mooring_model::{Deployment, NodeId, Sha256Digest};
-use mooring_render::EngineCatalog;
-use mooring_render::vps::bundle;
-use mooring_store::read_snapshot;
+use mooring_model::{Deployment, NodeId};
 
 use crate::app::Env;
-use crate::daemon::deployed::ENGINES_DIRECTORY;
 use crate::error::LocalError;
-use crate::node::engines::pinned_catalog;
+use crate::node::rendered::{Renders, Unreadable};
 use crate::user::Start;
 use crate::user_spares::NewUser;
 
@@ -51,12 +48,14 @@ impl NextApply {
         match self {
             Self::AddsLive => "adds the user to the running Xray, with no restart",
             Self::KeptUnpaid => "keeps the unpaid user unserved, with no restart",
-            Self::Fresh => "restarts its engines: the user's credentials there are new",
+            Self::Fresh => {
+                "needs a restart, since the user's credentials there are new: `node apply` makes it only with `--restart`, the night's run in its window"
+            }
             Self::Behind => {
-                "also carries changes it has not applied yet, and restarts its engines if any of them needs it"
+                "also carries changes it has not applied yet: if any needs a restart, `node apply` makes it only with `--restart`, the night's run in its window"
             }
             Self::OtherRender => {
-                "also carries what this build renders differently from what it last applied, and restarts its engines if any of that needs it"
+                "also carries what this build renders differently from what it last applied: if any of that needs a restart, `node apply` makes it only with `--restart`, the night's run in its window"
             }
         }
     }
@@ -94,9 +93,12 @@ pub(crate) fn lines(
         } else {
             let renders = match &mut renders {
                 Some(renders) => renders,
-                None => renders.insert(Renders::read(env, support, deployment, node)?),
+                None => renders.insert(read(env, support, deployment, node)?),
             };
-            if renders.digest(deployment, node)? == applied.digest {
+            if renders
+                .confirmed(deployment, node, applied)
+                .map_err(|error| unrendered(node, LocalError::Render(error)))?
+            {
                 match start {
                     Start::Active => NextApply::AddsLive,
                     Start::Unpaid => NextApply::KeptUnpaid,
@@ -110,34 +112,19 @@ pub(crate) fn lines(
     Ok(lines)
 }
 
-/// What a node's bundle is rendered from: the deployment's secrets and the
-/// engines this build pins, as `node apply` and the apply job render it.
-struct Renders {
-    secrets: SecretSnapshot,
-    engines: EngineCatalog,
-}
-
-impl Renders {
-    /// Reads them for the first node to render, `node`.
-    fn read(
-        env: &Env<'_>,
-        support: &Path,
-        deployment: &Deployment,
-        node: &NodeId,
-    ) -> Result<Self, LocalError> {
-        let secrets = read_snapshot(&*env.secrets, &deployment.required_secrets())
-            .map_err(|error| LocalError::OpeningSecrets(Box::new(error)))?;
-        let engines = pinned_catalog(&support.join(ENGINES_DIRECTORY), env.engine_pins)
-            .map_err(|error| unrendered(node, error))?;
-        Ok(Self { secrets, engines })
-    }
-
-    /// The digest of `node`'s bundle, as `node apply` would confirm it.
-    fn digest(&self, deployment: &Deployment, node: &NodeId) -> Result<Sha256Digest, LocalError> {
-        bundle(deployment, node, &self.secrets, &self.engines)
-            .map(|bundle| bundle.digest())
-            .map_err(|error| unrendered(node, LocalError::Render(error)))
-    }
+/// What the bundles are rendered from, read for the first node to render,
+/// `node`: secrets that cannot be read refuse the add, and so do engines
+/// this build cannot pin, as `node`'s.
+fn read(
+    env: &Env<'_>,
+    support: &Path,
+    deployment: &Deployment,
+    node: &NodeId,
+) -> Result<Renders, LocalError> {
+    Renders::read(env, support, deployment).map_err(|error| match error {
+        Unreadable::Secrets(error) => LocalError::OpeningSecrets(Box::new(error)),
+        Unreadable::Engines(error) => unrendered(node, error),
+    })
 }
 
 /// `node`'s bundle could not be rendered, for `source`.

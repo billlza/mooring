@@ -17,6 +17,7 @@ on:
     branches: [main]
     paths:
       - crates/mooring-agent/src/txn/xray_users.rs
+      - crates/mooring-agent/src/txn/xray_users/**
       - crates/mooring-agent/src/tests/txn/host_accounts.rs
       - crates/mooring-agent/src/accounts.rs
       - crates/mooring-agent/src/layout.rs
@@ -34,6 +35,7 @@ on:
   pull_request:
     paths:
       - crates/mooring-agent/src/txn/xray_users.rs
+      - crates/mooring-agent/src/txn/xray_users/**
       - crates/mooring-agent/src/tests/txn/host_accounts.rs
       - crates/mooring-agent/src/accounts.rs
       - crates/mooring-agent/src/layout.rs

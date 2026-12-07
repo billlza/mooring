@@ -147,7 +147,7 @@ fn an_hourly_resume_the_cap_holds_back_asks_no_node() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 3,
+            "version": 4,
             "at": NOW + 3600,
             "ran": true,
             "form": "expiry_resumes",
@@ -167,6 +167,7 @@ fn an_hourly_resume_the_cap_holds_back_asks_no_node() {
             }},
             "removals": null,
             "spares": null,
+            "drift": null,
             "nodes": null
         })
     );
@@ -268,4 +269,55 @@ fn outside_the_window_a_firing_that_cannot_tell_reports_why() {
         outcome.stderr
     );
     assert!(harness.nodes.seen.borrow().is_empty());
+}
+
+#[test]
+fn hourly_paid_opening_sends_no_restart_permission() {
+    use super::apply::{bundle_and_header, script_hello_and_blobs};
+    use super::support::{Answered, Expected, ExpectedRemote, Sent};
+    use crate::daemon::deployed::ENGINES_DIRECTORY;
+    use mooring_agent_proto::{Generation, LineRequest, RequestKind, Response, Restarts};
+    use mooring_model::Deployment;
+
+    let mut harness = job(fixture(|parts| {
+        for node in &mut parts.nodes {
+            if let NodeLifecycle::Applied { site, .. } = &node.lifecycle
+                && node.id.as_str() == "ams1"
+            {
+                node.lifecycle = NodeLifecycle::Adopted { site: site.clone() };
+            }
+        }
+        added_unpaid(parts, FIRST, at(NOW - 86_400));
+    }));
+    pay(&mut harness, FIRST, NOW + 1800);
+    harness.now.set(NOW + 3600);
+    let mut expected = deployment(&harness).into_parts();
+    expected.config_generation = expected.config_generation.next().unwrap();
+    user(&mut expected, FIRST).resume().unwrap();
+    let expected = Deployment::try_from(expected).unwrap();
+    let engines = harness.support_dir().join(ENGINES_DIRECTORY);
+    let (_, header) = bundle_and_header(&harness, &engines, &expected);
+    script_hello_and_blobs(&harness, header.blobs());
+    harness.nodes.expect(
+        Expected::Request {
+            identity: "ops_ed25519",
+            remote: ExpectedRemote::Forced,
+            kind: RequestKind::Apply,
+        },
+        Answered::Replied(Ok(Response::Unchanged {
+            generation: Generation::new(expected.config_generation().get()),
+        })),
+    );
+    let outcome = harness.run(&["apply", "--pending"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(status(&harness, FIRST), UserStatus::Active);
+    let seen = harness.nodes.seen.borrow();
+    let sent: Vec<_> = seen
+        .iter()
+        .filter_map(|(_, request)| match request {
+            Sent::Request(LineRequest::Apply { restarts, .. }) => Some(*restarts),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [Restarts::Refused]);
 }
