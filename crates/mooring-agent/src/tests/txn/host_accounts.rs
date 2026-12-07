@@ -172,3 +172,27 @@ fn an_account_that_cannot_be_made_fails_the_change_before_staging() {
         Some(HostProfileVersion::new(2))
     );
 }
+
+/// The Linux CI runner supplies a fresh host for the real account tools.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "runs in the disposable Linux account-isolation job"]
+fn provision_the_target_account_lab() {
+    use crate::accounts::{self, Converging};
+    use crate::host::RealNode;
+    use crate::paths::Paths;
+    use mooring_agent_proto::HostFile;
+    let output = std::env::var_os("MOORING_HOST_LAB").expect("dedicated runner output directory");
+    let paths = Paths::system();
+    assert!(
+        !paths.var_lib().exists(),
+        "the runner must have no Mooring deployment"
+    );
+    accounts::converge(&paths, &RealNode, Converging::Transaction).unwrap();
+    crate::layout::converge(&paths, &HostProfile::CURRENT).unwrap();
+    fs::write(
+        std::path::Path::new(&output).join("target.service"),
+        HostProfile::CURRENT.render(HostFile::TargetCheckUnit),
+    )
+    .unwrap();
+}
