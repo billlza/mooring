@@ -355,7 +355,11 @@ fn device_vocabularies_hold_the_observed_values_only() {
         WifiApStatus::ALL,
         WifiApStatus::wire,
         WifiApStatus::from_wire,
-        &[("Off", "off")],
+        &[
+            ("Off", "off"),
+            ("On", "on"),
+            ("Unrecognized", "unrecognized"),
+        ],
     );
     check(
         LteBandwidth::ALL,

@@ -610,12 +610,12 @@
         }
       }
     },
-    "Access points": {
+    "Access points reported by M7": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "接入点"
+            "value": "M7 报告的接入点状态"
           }
         }
       }
@@ -4492,6 +4492,16 @@
         }
       }
     },
+    "Unrecognized firmware state": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固件报告了暂未识别的状态"
+          }
+        }
+      }
+    },
     "Up": {
       "localizations": {
         "zh-Hans": {
@@ -4772,12 +4782,12 @@
         }
       }
     },
-    "Wi-Fi clients": {
+    "Wi-Fi clients reported by M7": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wi-Fi 客户端"
+            "value": "M7 报告的 Wi-Fi 客户端数"
           }
         }
       }

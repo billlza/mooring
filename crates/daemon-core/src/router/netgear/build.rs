@@ -111,6 +111,10 @@ impl Leaves {
         self.text_at(leaf, None)
     }
 
+    fn access_point(&self, leaf: NetgearLeaf) -> Result<WifiApStatus, RouterParseError> {
+        Ok(WifiApStatus::from_wire(self.text(leaf)?).unwrap_or(WifiApStatus::Unrecognized))
+    }
+
     fn line(&self, leaf: NetgearLeaf) -> Result<&str, RouterParseError> {
         match self.value(leaf, None)? {
             LeafValue::Line(text) => Ok(text),
@@ -431,9 +435,9 @@ fn status_parts(leaves: &Leaves) -> Result<RouterStatusParts, RouterParseError> 
         },
         wifi: RouterWifi {
             enabled: leaves.bool(L::WifiEnabled)?,
-            main: leaves.vocabulary(L::WifiStatus, None, WifiApStatus::from_wire)?,
-            guest: leaves.vocabulary(L::WifiGuestStatus, None, WifiApStatus::from_wire)?,
-            aux: leaves.vocabulary(L::WifiAuxStatus, None, WifiApStatus::from_wire)?,
+            main: leaves.access_point(L::WifiStatus)?,
+            guest: leaves.access_point(L::WifiGuestStatus)?,
+            aux: leaves.access_point(L::WifiAuxStatus)?,
             clients: leaves.integer(L::WifiClientCount)?,
         },
         settings: RouterSettings {

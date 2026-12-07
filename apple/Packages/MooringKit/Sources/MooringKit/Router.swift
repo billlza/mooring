@@ -124,11 +124,15 @@ public enum ChargeSource: String, Decodable, Sendable, CaseIterable {
 /// A Wi-Fi access point's status.
 public enum WifiApStatus: String, Decodable, Sendable, CaseIterable {
     case off = "off"
+    case on = "on"
+    case unrecognized
 
-    /// The M7's own spelling.
+    /// A known M7 spelling or the marker for an unrecognized state.
     public var wire: String {
         switch self {
         case .off: "Off"
+        case .on: "On"
+        case .unrecognized: "Unrecognized"
         }
     }
 }

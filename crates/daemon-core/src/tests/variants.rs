@@ -1043,8 +1043,10 @@ fn the_variants_fixture_lists_every_variant() {
         &v.wifi_ap_status,
         |value| match value {
             WifiApStatus::Off => 0,
+            WifiApStatus::On => 1,
+            WifiApStatus::Unrecognized => 2,
         },
-        1,
+        3,
     );
     every_variant(
         "lte_bandwidth",
