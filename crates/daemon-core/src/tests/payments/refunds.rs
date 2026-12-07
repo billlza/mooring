@@ -797,7 +797,7 @@ fn the_use_is_recorded_on_the_refund_that_takes_a_pack_back_and_no_other() {
     }
 }
 
-/// A ledger of version 1, 2, 3 or 4 is read, and written as version 5; the first three
+/// A ledger of version 1, 2, 3 or 4 is read, and written as version 6; the first three
 /// of them knew a make-up, so it has none. Version 1 recorded no use, and
 /// version 2 took a pack back whole when the usage could not tell: both
 /// such refunds wait for the usage, so their packs count in full again. A
@@ -848,7 +848,7 @@ fn earlier_versions_of_the_ledger_are_lifted() {
     assert!(lifted.make_ups().is_empty());
     assert_eq!(lifted.last_make_up(), 0);
     let written = String::from_utf8(lifted.encode().unwrap()).unwrap();
-    assert!(written.starts_with("{\n  \"version\": 5,"), "{written}");
+    assert!(written.starts_with("{\n  \"version\": 6,"), "{written}");
     // Version 3 knew no make-up.
     for (key, recorded) in [("make_ups", json!([])), ("last_make_up", json!(0))] {
         let mut known = version_3.clone();
@@ -886,7 +886,7 @@ fn earlier_versions_of_the_ledger_are_lifted() {
         assert_eq!(uses(&lifted, B), [None]);
         assert_eq!(counted(&lifted, B), span(now, now + DAY));
         let written = String::from_utf8(lifted.encode().unwrap()).unwrap();
-        assert!(written.starts_with("{\n  \"version\": 5,"), "{written}");
+        assert!(written.starts_with("{\n  \"version\": 6,"), "{written}");
         assert_eq!(PaymentLedger::decode(written.as_bytes()).unwrap(), lifted);
     }
     // A refund the portal dated after Mooring applied it: the use counts
@@ -908,11 +908,15 @@ fn earlier_versions_of_the_ledger_are_lifted() {
             "{pack_use}"
         );
     }
+    // The version-5 wire format includes Stripe confirmations and make-ups.
+    let mut version_five = current.clone();
+    version_five["version"] = json!(5);
+    assert_eq!(read(&version_five).unwrap(), ledger);
     let mut unknown = current;
-    unknown["version"] = json!(6);
+    unknown["version"] = json!(7);
     assert!(matches!(
         read(&unknown),
-        Err(LedgerError::UnknownVersion { found: 6 })
+        Err(LedgerError::UnknownVersion { found: 7 })
     ));
 }
 

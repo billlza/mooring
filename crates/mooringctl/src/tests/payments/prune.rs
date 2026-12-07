@@ -5,6 +5,7 @@
 //! said, not kept, and tried again only a while later. (The daemon's prune
 //! that succeeds is in `tests::payments::daemon`.)
 
+use mooring_daemon_core::payments::PlanBook;
 use std::fs;
 use std::num::NonZeroU64;
 
@@ -121,7 +122,7 @@ fn a_prune_counts_the_make_ups_it_deletes() {
     )
     .unwrap();
     let ledger = PaymentLedger::new()
-        .apply(&page, &users, now, false)
+        .apply_planned(&page, &users, now, false, &PlanBook::default())
         .unwrap()
         .ledger
         .make_up(
