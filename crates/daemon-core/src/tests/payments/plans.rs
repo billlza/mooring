@@ -1074,11 +1074,11 @@ fn stripe_is_asked_about_a_grant_on_its_plan_s_links() {
     }
 }
 
-/// A grant held for its plan was added by version 5 of the ledger: a
-/// version-4 file that holds one is refused, and one that holds another
+/// A grant held for its plan was added by version 6 of the ledger: a
+/// version-5 file that holds one is refused, and one that holds another
 /// hold is read as written.
 #[test]
-fn a_grant_held_for_its_plan_is_of_version_5() {
+fn a_grant_held_for_its_plan_is_of_version_6() {
     let users = pilot_users();
     let book = book_of(vec![listed("plan-month", "month", 100, 800, "1Month")]);
     let mut dearer = Terms::month(DEARER, "pilotuserb").grant(1);
@@ -1094,17 +1094,17 @@ fn a_grant_held_for_its_plan_is_of_version_5() {
             .unwrap()
             .ledger;
         let mut written: Value = serde_json::from_slice(&ledger.encode().unwrap()).unwrap();
-        assert_eq!(written["version"], json!(5));
+        assert_eq!(written["version"], json!(6));
         assert_eq!(read(&written).unwrap(), ledger);
-        written["version"] = json!(4);
-        let as_4 = read(&written);
+        written["version"] = json!(5);
+        let as_5 = read(&written);
         if for_plan {
             assert!(
-                matches!(as_4, Err(LedgerError::Inconsistent { .. })),
-                "{as_4:?}"
+                matches!(as_5, Err(LedgerError::Inconsistent { .. })),
+                "{as_5:?}"
             );
         } else {
-            assert_eq!(as_4.unwrap(), ledger);
+            assert_eq!(as_5.unwrap(), ledger);
         }
     }
 }

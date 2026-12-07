@@ -31,7 +31,7 @@ pub(super) struct LedgerFile {
     pub(super) orders: Vec<OrderRecord>,
 }
 
-/// A version-3 order: its grant records nothing of Stripe.
+/// An order in versions 3 and 4: its grant records nothing of Stripe.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OrderRecord {
@@ -45,7 +45,7 @@ pub(super) struct OrderRecord {
     pub(super) dispute: Option<DisputeRecord>,
 }
 
-/// A grant as versions 1 to 3 recorded it.
+/// A grant as versions 1 to 4 recorded it.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GrantRecord {
@@ -64,12 +64,14 @@ impl LedgerFile {
             pulled_at: self.pulled_at,
             stopped: self.stopped,
             orders: self.orders.into_iter().map(OrderRecord::lift).collect(),
+            make_ups: Vec::new(),
+            last_make_up: 0,
         }
     }
 }
 
 impl OrderRecord {
-    fn lift(self) -> super::OrderRecord {
+    pub(super) fn lift(self) -> super::OrderRecord {
         super::OrderRecord {
             order: self.order,
             terms: self.terms,

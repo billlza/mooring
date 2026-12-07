@@ -3,7 +3,8 @@
 //! The ledger's version 2 (2026-11-12), when the refund that takes a pack
 //! back recorded what the daemon's usage report said as it was applied, and
 //! took the pack back whole when the report could not tell. Read and lifted
-//! to version 3, and from there to the current one; never written.
+//! to version 3 ([`super::v3`]), and from there to the current version,
+//! never written.
 //!
 //! The lift, for the refund that takes a granted pack back:
 //!
