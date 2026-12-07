@@ -16,6 +16,12 @@ function renderRadioLayoutPreview
     cleanup = onCleanup(@() close(fig));
     fig.Units = "pixels";
     drawnow;
+    disp(fig.Position)
+    disp(get(groot, "ScreenSize"))
+    for panel = findobj(fig, "Type", "axes")'
+        disp(string(panel.Title.String))
+        disp([getpixelposition(panel), numel(panel.YTick)])
+    end
     exportgraphics(fig, fullfile(output, "default.png"), "Resolution", 120);
     fig.Position(3:4) = [1100 950];
     drawnow;

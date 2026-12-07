@@ -80,10 +80,12 @@ jobs:
           sys.exit(0 if covered >= 0.95 * total else "under 95 %")
           PY
       - name: Render figures for visual review
+        if: ${{ !cancelled() }}
         uses: matlab-actions/run-command@37b454c384483087929a3d652be474ba585a9659 # v2
         with:
           command: addpath('matlab','matlab/tests'); renderRadioLayoutPreview
       - name: Save radio figure review images
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: radio-layout-${{ matrix.release }}
