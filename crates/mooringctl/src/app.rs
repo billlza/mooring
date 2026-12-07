@@ -82,8 +82,8 @@ pub(crate) struct Env<'a> {
     /// (`mooring_macsys::redirect_stderr` in the binary).
     pub(crate) redirect_stderr: &'a crate::daemon::log::RedirectStderr<'a>,
     /// Whether the agreement this build ships covers the portal
-    /// (`PortalAgreement::SHIPPED` in the binary): the portal's exports are
-    /// refused until it does.
+    /// (`PortalAgreement::SHIPPED` in the binary, open since revision 2):
+    /// while it does not, the portal's exports are refused.
     pub(crate) portal_agreement: mooring_model::PortalAgreement,
     /// How the payment pull reaches the portal (`/usr/bin/curl` in the
     /// binary).
@@ -120,9 +120,21 @@ pub(crate) fn run(
     );
     let result = match command {
         Command::Router(command) => execute(command, env, out),
-        Command::User(UserCommand::Add { client, mlkem }) => {
-            crate::user::add(env, out, client.into(), mlkem)
-        }
+        Command::User(UserCommand::Add {
+            client,
+            mlkem,
+            unpaid,
+        }) => crate::user::add(
+            env,
+            out,
+            client.into(),
+            mlkem,
+            if unpaid {
+                crate::user::Start::Unpaid
+            } else {
+                crate::user::Start::Active
+            },
+        ),
         Command::User(UserCommand::Alias { user }) => crate::user::alias(env, out, &user),
         Command::User(UserCommand::Agree { user }) => crate::user::agree(env, out, &user),
         Command::User(UserCommand::Forget { user, yes }) => {
@@ -143,6 +155,13 @@ pub(crate) fn run(
         Command::User(UserCommand::ExportProfiles { users, out: path }) => {
             crate::user::export_profiles(env, out, err, &users, &path)
         }
+        Command::User(UserCommand::MakeUp {
+            user,
+            days,
+            gb,
+            reason,
+            yes,
+        }) => crate::user_make_up::make_up(env, out, &user, days, gb, reason.into(), yes),
         Command::User(UserCommand::Usage {
             user,
             json,
