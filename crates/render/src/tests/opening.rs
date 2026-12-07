@@ -157,3 +157,28 @@ fn a_user_with_fresh_credentials_changes_the_start_time_files() {
         );
     }
 }
+
+#[test]
+fn an_unpaid_user_taking_a_spare_is_unserved_until_the_paid_resume() {
+    let mut fixture = mooring_fixtures::two_nodes_three_users().unwrap();
+    let id = add_spare(&mut fixture);
+    let before = fixture.deployment.clone();
+    let active = edit(&before, |parts| {
+        let spare = parts.take_spare(&id).unwrap();
+        parts.users.push(taken(spare.id, spare.per_node));
+    });
+    let unpaid = edit(&active, |parts| {
+        let user = parts.users.iter_mut().find(|user| user.id == id).unwrap();
+        user.policy.expires_at = Some(FIXTURE_NOW);
+        user.suspend(SuspendReason::Expired, FIXTURE_NOW).unwrap();
+    });
+    for node in before.nodes().keys() {
+        for managed in ManagedFile::ALL {
+            assert!(
+                file(&fixture, &before, node, *managed) == file(&fixture, &unpaid, node, *managed),
+                "{node}: {managed:?} changed before payment"
+            );
+        }
+    }
+    assert_opens_without_a_restart(&fixture, &unpaid, &active, &id);
+}
