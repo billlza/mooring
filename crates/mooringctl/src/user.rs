@@ -17,7 +17,8 @@ use mooring_keys::credentials;
 use mooring_model::ids::MAX_LABEL_CHARS;
 use mooring_model::{
     AgreementRecord, AgreementVersion, Bookkeeping, CalendarDate, Capability, ClientLine,
-    ClientProfile, LocalLabel, ModelError, NodeId, User, UserId, UserPolicy, UserStatus,
+    ClientProfile, LocalLabel, ModelError, NodeId, SuspendReason, User, UserId, UserPolicy,
+    UserStatus,
 };
 use mooring_store::{Store, read_snapshot, update_config_with_secrets};
 
@@ -40,8 +41,19 @@ const fn line_name(line: ClientLine) -> &'static str {
     }
 }
 
-/// `user add [--client cfm05|cfm04] [--mlkem]` (design §9.4, §13.6,
-/// §15.3): adds an active user on `line`, with credentials (a short id, a
+/// How a user added starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// Active: served once every node is applied.
+    Active,
+    /// Suspended at expiry, its expiry the time it is added (`--unpaid`):
+    /// served once a payment lifts the suspension and the apply job
+    /// resumes it (design §9.6, §13.6).
+    Unpaid,
+}
+
+/// `user add [--client cfm05|cfm04] [--mlkem] [--unpaid]` (design §9.4, §13.6,
+/// §15.3): adds a user on `line`, suspended at expiry until paid with `--unpaid`, with credentials (a short id, a
 /// VLESS UUID, a Hysteria2 password and a loopback UUID) on every node
 /// that is not retiring, so that the user holds every node it can be
 /// served by. The user takes the spare user with the lowest id, and with
@@ -57,11 +69,12 @@ const fn line_name(line: ClientLine) -> &'static str {
 /// once it is there: a planned node cancelled meanwhile is gone with a
 /// record that keeps the generation (`node cancel`), and a user given
 /// credentials on it from an earlier read would be refused by the store
-/// (`UnknownNode`), after the label was typed.
+/// (`UnknownNode`), after the label was typed. An unpaid user's time is
+/// read then too.
 ///
 /// The credentials minted are written to the keychain before the state
 /// that references them (`update_config_with_secrets`); the model refuses
-/// a user over the cap, and then nothing is written. A taken spare's
+/// an active user over the cap, and then nothing is written. A taken spare's
 /// credentials on a retiring node are deleted after the commit: should
 /// that fail, the user is added and reported all the same, and the
 /// command fails with `StateCommitted`. Adding a user is a
@@ -76,6 +89,7 @@ pub(crate) fn add(
     out: &mut dyn Write,
     line: ClientLine,
     mlkem: bool,
+    start: Start,
 ) -> Result<(), CommandError> {
     let capabilities = if mlkem {
         if !line.accepts(Capability::RealityMlkemOptIn) {
@@ -91,7 +105,7 @@ pub(crate) fn add(
     let state = load(&store)?;
     let deployment = &state.deployment;
     let new = user_spares::new_user(deployment)?;
-    let openings = user_opening::lines(env, store.dir(), deployment, &new)?;
+    let openings = user_opening::lines(env, store.dir(), deployment, &new, start)?;
     let id = new.id.clone();
     let nodes = new
         .per_node
@@ -99,13 +113,29 @@ pub(crate) fn add(
         .map(NodeId::as_str)
         .collect::<Vec<_>>()
         .join(", ");
+    let (status, policy) = match start {
+        Start::Active => (UserStatus::Active, UserPolicy::NONE),
+        Start::Unpaid => {
+            let now = (env.clock)()?;
+            (
+                UserStatus::Suspended {
+                    reason: SuspendReason::Expired,
+                    since: now,
+                },
+                UserPolicy {
+                    expires_at: Some(now),
+                    quota: None,
+                },
+            )
+        }
+    };
     let user = User {
         id: id.clone(),
         label,
         client: ClientProfile { line, capabilities },
-        status: UserStatus::Active,
+        status,
         per_node: new.per_node.clone(),
-        policy: UserPolicy::NONE,
+        policy,
         alias: None,
         agreement: None,
     };
@@ -142,13 +172,20 @@ pub(crate) fn add(
     } else {
         "no spare user was ready; the nightly apply job draws them in its window".to_owned()
     };
+    let (unpaid, next) = match start {
+        Start::Active => ("", "then `user agree` and `user export`"),
+        Start::Unpaid => (
+            "; suspended until paid (its expiry is the time it was added)",
+            "then `user agree`; after payment the next hourly apply can resume the user and their profile can be exported",
+        ),
+    };
     let mut lines = vec![format!(
-        "added user {id}: {}, {held} ({spares})",
+        "added user {id}: {}, {held} ({spares}){unpaid}",
         line_name(line)
     )];
     lines.extend(openings);
     lines.push(format!(
-        "next: `mooringctl user alias {id}`, then `node apply` each of those nodes, then `user agree` and `user export`"
+        "next: `mooringctl user alias {id}`, then `node apply` each of those nodes, {next}"
     ));
     // The user is added. Keychain items its change left behind, a taken
     // spare's on a retiring node, are the failure to report, whatever
@@ -369,12 +406,15 @@ fn profiles_summary(path: &Path, selection: &ProfileSelection) -> String {
 
 /// What the portal's import does to the subscription link of a user
 /// withheld for `why` (the operator's decision, 2026-11-06): a suspension,
-/// whatever its reason, or a missing acceptance only pauses it, until a
-/// bundle delivers the user again; a revocation ends it for good.
+/// whatever its reason, pauses it until a bundle delivers the user again; a
+/// user without an acceptance of a revision that covers the portal is
+/// offered nothing there until they accept one (the operator's decision of
+/// 2026-11-15); a revocation ends it for good.
 const fn link_at_import(why: &Withheld) -> &'static str {
     match why {
-        Withheld::Suspended | Withheld::AgreementNotAccepted { .. } => {
-            "pauses their subscription link until a bundle delivers them again"
+        Withheld::Suspended => "pauses their subscription link until a bundle delivers them again",
+        Withheld::AgreementNotAccepted { .. } => {
+            "offers them nothing at the portal until they accept that revision and a bundle delivers them"
         }
         Withheld::BeingRevoked | Withheld::Revoked => "ends their subscription link for good",
     }

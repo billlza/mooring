@@ -4,10 +4,15 @@
 //! standard output, which names users by id; the log's lines, which count
 //! users and name none (design §15.7: a log line can outlive the 13 months
 //! the agreement keeps a user's records); and, with `--json`, one JSON line
-//! (version 3): `{"version":3,"at":<secs>,"ran":false}` for a firing outside
-//! the window, otherwise `ran: true` with `policy`, `removals`, `spares`,
-//! `drift` and `nodes`. Version 2 added `spares` and version 3 `drift`
-//! (both 2026-11-14).
+//! (version 4): `{"version":4,"at":<secs>,"ran":false}` for a firing outside
+//! the window that found nothing to resume, otherwise `ran: true` with
+//! `form`, `policy`, `removals` and `nodes`. The `form` is `full` for the
+//! whole job, and `expiry_resumes` for an hourly firing outside the window,
+//! whose `removals` is `null`, and whose `nodes` is `null` when it resumed
+//! no one and so applied no node. Version 1 had no `form`, and every run it
+//! reported was the whole job.
+//! Version 3 adds the full run's spare-user step; an hourly resume reports it as null.
+//! Version 4 adds render drift on full runs.
 
 use std::io::Write;
 
@@ -21,7 +26,7 @@ use crate::payments::notes::stamp;
 use crate::state::output;
 
 /// The version of the `--json` outcome.
-pub(crate) const OUTCOME_VERSION: u32 = 3;
+pub(crate) const OUTCOME_VERSION: u32 = 4;
 
 /// What refused the policy step, in words that name no user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -31,7 +36,7 @@ pub(crate) enum RefusalKind {
     PaymentFiles,
     /// The collected usage cannot be read or is inconsistent.
     Usage,
-    /// A suspension for quota is dated after the run's time.
+    /// An expiry or quota suspension is dated after the run's time.
     ClockSteppedBack,
     /// The policy could not be evaluated otherwise.
     Policy,
@@ -45,7 +50,7 @@ impl RefusalKind {
             }
             Self::Usage => "the usage the daemon collected cannot be read or is inconsistent",
             Self::ClockSteppedBack => {
-                "a suspension for quota is dated after now: the clock stepped back, or a record is wrong"
+                "a suspension is dated after now: the clock stepped back, or a record is wrong"
             }
             Self::Policy => "the users' policy could not be evaluated",
         }
@@ -212,6 +217,12 @@ impl PolicyOutcome {
                 line
             }
         }
+    }
+
+    /// Whether a user was resumed, so that the nodes behind have someone
+    /// new to serve.
+    pub(crate) fn resumed_any(&self) -> bool {
+        matches!(self, Self::CarriedOut(done) if !done.resumed.is_empty())
     }
 
     fn failures(&self) -> usize {
@@ -509,8 +520,38 @@ pub(crate) enum NodeResult {
     /// It did not.
     Failed {
         /// Why.
-        error: String,
+        error: NodeFailure,
     },
+}
+
+/// What stands in a node's failure for a user its error names.
+const A_USER: &str = "<user>";
+
+/// Why a node's apply failed, naming no user: the error's text with each
+/// of the deployment's user ids in it replaced by `<user>`. An error can
+/// name a user (a user's secret, `user/<user>/lon1/vless-uuid`), and the
+/// node's line goes to the log, which names none (§15.7). In the JSON
+/// outcome it is that text alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub(crate) struct NodeFailure(String);
+
+impl NodeFailure {
+    /// `error` with each of `users` replaced. A user id is ten random
+    /// base32 characters, so no other text is taken for one.
+    pub(crate) fn naming_no_user<'u>(
+        error: &str,
+        users: impl IntoIterator<Item = &'u UserId>,
+    ) -> Self {
+        Self(users.into_iter().fold(error.to_owned(), |text, user| {
+            text.replace(user.as_str(), A_USER)
+        }))
+    }
+
+    /// Its text.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// One node's apply.
@@ -523,18 +564,51 @@ pub(crate) struct NodeOutcome {
 }
 
 impl NodeOutcome {
-    /// Its line, in the report and the log alike: it names a node only,
-    /// and an error's lines (ssh's own, say) are joined into one.
+    /// Its line, in the report and the log alike: it names a node only
+    /// ([`NodeFailure`]), and an error's lines (ssh's own, say) are joined
+    /// into one.
     pub(crate) fn log_line(&self) -> String {
         match &self.result {
             NodeResult::Applied => format!("{}: applied", self.node),
             NodeResult::Failed { error } => format!(
                 "{}: apply failed: {}",
                 self.node,
-                error.split('\n').collect::<Vec<_>>().join(" / ")
+                error.as_str().split('\n').collect::<Vec<_>>().join(" / ")
             ),
         }
     }
+}
+
+/// Which form of the job ran, and what it did after the policy step.
+#[derive(Debug)]
+pub(crate) enum Form {
+    /// The whole job, in the window or at the operator's `--now`.
+    Full {
+        /// The removals.
+        removals: Removals,
+        /// Top up spare users inside the nightly window.
+        spares: Spares,
+        /// Updated bundles detected in the nightly window.
+        drift: Drift,
+        /// The applies of the nodes behind.
+        nodes: Vec<NodeOutcome>,
+    },
+    /// An hourly firing outside the window, which only resumes the
+    /// suspensions at expiry that a payment has lifted.
+    ExpiryResumes {
+        /// The applies of the nodes behind, made only once a user was
+        /// resumed: `None` when the firing resumed no one, so that a node
+        /// left behind otherwise waits for the night's run.
+        nodes: Option<Vec<NodeOutcome>>,
+    },
+}
+
+/// A form's name in the `--json` outcome.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FormName {
+    Full,
+    ExpiryResumes,
 }
 
 /// What one run did.
@@ -544,14 +618,8 @@ pub(crate) struct Outcome {
     pub(crate) at: UnixTime,
     /// The policy step.
     pub(crate) policy: PolicyOutcome,
-    /// The removals.
-    pub(crate) removals: Removals,
-    /// The spare users.
-    pub(crate) spares: Spares,
-    /// The nodes on another build's bundle.
-    pub(crate) drift: Drift,
-    /// The node applies.
-    pub(crate) nodes: Vec<NodeOutcome>,
+    /// Which form ran, and what it did after the policy step.
+    pub(crate) form: Form,
 }
 
 #[derive(Serialize)]
@@ -559,11 +627,12 @@ struct Ran<'a> {
     version: u32,
     at: UnixTime,
     ran: bool,
+    form: FormName,
     policy: &'a PolicyOutcome,
-    removals: &'a Removals,
-    spares: &'a Spares,
-    drift: &'a Drift,
-    nodes: &'a [NodeOutcome],
+    removals: Option<&'a Removals>,
+    spares: Option<&'a Spares>,
+    drift: Option<&'a Drift>,
+    nodes: Option<&'a [NodeOutcome]>,
 }
 
 #[derive(Serialize)]
@@ -578,36 +647,69 @@ impl Outcome {
     /// was refused, each change, removal and node apply that failed, the
     /// spare users' step and the render-drift step.
     pub(crate) fn failures(&self) -> usize {
+        let removals = match &self.form {
+            Form::Full {
+                removals,
+                spares,
+                drift,
+                ..
+            } => removals.failures() + spares.failures() + drift.failures(),
+            Form::ExpiryResumes { .. } => 0,
+        };
         self.policy.failures()
-            + self.removals.failures()
-            + self.spares.failures()
-            + self.drift.failures()
+            + removals
             + self
-                .nodes
+                .nodes()
                 .iter()
                 .filter(|node| matches!(node.result, NodeResult::Failed { .. }))
                 .count()
+    }
+
+    /// The node applies made, if any.
+    fn nodes(&self) -> &[NodeOutcome] {
+        match &self.form {
+            Form::Full { nodes, .. } | Form::ExpiryResumes { nodes: Some(nodes) } => nodes,
+            Form::ExpiryResumes { nodes: None } => &[],
+        }
     }
 
     /// Writes the end of the report: each node's line and the summary, or
     /// the whole outcome as one JSON line.
     pub(crate) fn finish(&self, out: &mut dyn Write, json: bool) -> Result<(), CommandError> {
         if json {
+            let (form, removals, spares, drift, nodes) = match &self.form {
+                Form::Full {
+                    removals,
+                    spares,
+                    drift,
+                    nodes,
+                } => (
+                    FormName::Full,
+                    Some(removals),
+                    Some(spares),
+                    Some(drift),
+                    Some(nodes.as_slice()),
+                ),
+                Form::ExpiryResumes { nodes } => {
+                    (FormName::ExpiryResumes, None, None, None, nodes.as_deref())
+                }
+            };
             return json_line(
                 out,
                 &Ran {
                     version: OUTCOME_VERSION,
                     at: self.at,
                     ran: true,
+                    form,
                     policy: &self.policy,
-                    removals: &self.removals,
-                    spares: &self.spares,
-                    drift: &self.drift,
-                    nodes: &self.nodes,
+                    removals,
+                    spares,
+                    drift,
+                    nodes,
                 },
             );
         }
-        let mut lines: Vec<String> = self.nodes.iter().map(NodeOutcome::log_line).collect();
+        let mut lines: Vec<String> = self.nodes().iter().map(NodeOutcome::log_line).collect();
         lines.push(self.summary());
         write_lines(out, &lines, &[])
     }
@@ -622,26 +724,49 @@ impl Outcome {
                 done.kept.len(),
             ),
         };
-        let removed = match &self.removals {
-            Removals::Skipped => 0,
-            Removals::Done(done) => done.removed.len(),
-        };
-        let applied = self
-            .nodes
-            .iter()
-            .filter(|node| node.result == NodeResult::Applied)
-            .count();
-        format!(
-            "apply at {}: {suspended} suspended, {resumed} resumed, {held_back} held back, {kept} kept suspended, {removed} removed, {} spare user(s) drawn, {applied} of {} node(s) behind applied; {} failure(s)",
-            stamp(self.at),
-            self.spares.drawn(),
-            self.nodes.len(),
-            self.failures()
-        )
+        let failures = self.failures();
+        let at = stamp(self.at);
+        match &self.form {
+            Form::Full {
+                removals,
+                spares,
+                nodes,
+                ..
+            } => {
+                let removed = match removals {
+                    Removals::Skipped => 0,
+                    Removals::Done(done) => done.removed.len(),
+                };
+                format!(
+                    "apply at {at}: {suspended} suspended, {resumed} resumed, {held_back} held back, {kept} kept suspended, {removed} removed, {} spare user(s) drawn, {}; {failures} failure(s)",
+                    spares.drawn(),
+                    applied(nodes)
+                )
+            }
+            Form::ExpiryResumes { nodes } => {
+                let nodes = nodes.as_deref().map_or_else(
+                    || "no node applied, as no one was resumed".to_owned(),
+                    applied,
+                );
+                format!(
+                    "apply at {at}, outside the window: {resumed} resumed at expiry, {held_back} held back, {kept} kept suspended, {nodes}; {failures} failure(s)"
+                )
+            }
+        }
     }
 }
 
-/// Reports a firing outside the window, which does nothing.
+/// How many of the node applies made went through, in the summary's words.
+fn applied(nodes: &[NodeOutcome]) -> String {
+    let applied = nodes
+        .iter()
+        .filter(|node| node.result == NodeResult::Applied)
+        .count();
+    format!("{applied} of {} node(s) behind applied", nodes.len())
+}
+
+/// Reports a firing outside the window that found no suspension at expiry
+/// a payment has lifted, and did nothing.
 pub(crate) fn outside_window(
     out: &mut dyn Write,
     at: UnixTime,
@@ -660,7 +785,7 @@ pub(crate) fn outside_window(
     write_lines(
         out,
         &[format!(
-            "apply: {} is outside the apply window (19:15 to 19:45 UTC); nothing done",
+            "apply: {} is outside the apply window (19:15 to 19:45 UTC), and no payment has lifted a suspension at expiry; nothing done",
             stamp(at)
         )],
         &[],
