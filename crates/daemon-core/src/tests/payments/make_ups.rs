@@ -1015,3 +1015,25 @@ fn the_daemon_decides_a_make_up_against_the_deployment() {
         Err(MakeUpRefusal::QuotaUnknown)
     );
 }
+
+#[test]
+fn the_released_version_four_ledger_preserves_make_ups_without_confirming_old_grants() {
+    let now = NOW.as_secs();
+    let (ledger, _) = step(
+        &PaymentLedger::new(),
+        Terms::month(A, "pilotusera").grant(1),
+        now,
+    );
+    let ledger = make_up(&ledger, &user_a(), days(7), now + DAY)
+        .unwrap()
+        .ledger;
+    let mut previous: Value = serde_json::from_slice(&ledger.encode().unwrap()).unwrap();
+    previous["version"] = json!(4);
+    let grant = previous["orders"][0]["grant"].as_object_mut().unwrap();
+    assert_eq!(grant.remove("confirmed"), Some(json!(false)));
+    let migrated = PaymentLedger::decode(&serde_json::to_vec(&previous).unwrap()).unwrap();
+    assert_eq!(migrated, ledger);
+    assert_eq!(migrated.last_make_up(), 1);
+    let next = make_up(&migrated, &user_a(), days(1), now + 2 * DAY).unwrap();
+    assert_eq!(next.record.number, number(2));
+}
