@@ -20,8 +20,7 @@ function fig = plotRadio(samples, options)
 %   A panel of names (the bands, the services, the changes) is as tall as
 %   its names need, a name being spelled as the table spells it. The
 %   panels share the time axis, and the last one alone names its times.
-%   Where names still lie over one another, the window is too low for
-%   them: make it taller.
+%   The initial figure height accounts for the panel titles and tick labels.
 %
 %   FIG = mooring.plotRadio(..., Visible="off") draws without showing the
 %   figure, for a script that saves it (exportgraphics).
@@ -65,7 +64,16 @@ function fig = plotRadio(samples, options)
     end
     rows(end) = rows(end) + 2;
 
-    fig = figure("Visible", options.Visible, "Name", "Mooring radio history");
+    fig = figure("Visible", options.Visible, "Name", "Mooring radio history", ...
+        "WindowStyle", "normal", "Units", "pixels");
+    % A layout row can carry two category names. Reserve two lines plus
+    % space for tick marks and panel titles, using the display's font scale.
+    fontPixels = get(groot, "DefaultAxesFontSize") * get(groot, "ScreenPixelsPerInch") / 72;
+    position = fig.Position;
+    figureHeight = max(position(4), ceil(2.5 * fontPixels * (sum(rows) + 2)));
+    position(2) = max(1, position(2) + position(4) - figureHeight);
+    position(4) = figureHeight;
+    fig.Position = position;
     tiles = tiledlayout(fig, sum(rows), 1, "TileSpacing", "compact");
     title(tiles, "Radio history, " + string(span(1), "yyyy-MM-dd HH:mm") + " to " ...
         + string(span(2), "yyyy-MM-dd HH:mm") + " UTC");
