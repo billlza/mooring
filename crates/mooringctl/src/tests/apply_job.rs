@@ -815,7 +815,7 @@ fn a_node_failing_on_a_users_secret_is_reported_naming_no_user() {
     assert!(
         outcome
             .stdout
-            .starts_with(&format!("ams1: {failed}\nlon1: {failed}\n")),
+            .starts_with(&format!("spare users: 3 ready\nams1: {failed}\nlon1: {failed}\n")),
         "{}",
         outcome.stdout
     );
@@ -870,7 +870,7 @@ fn launchds_run_fails_the_nodes_whose_secrets_the_keychain_does_not_answer() {
     let report = String::from_utf8(report).unwrap();
     assert!(
         report.ends_with(
-            "apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 of 2 node(s) behind applied; 2 failure(s)\n"
+            "apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 spare user(s) drawn, 0 of 2 node(s) behind applied; 2 failure(s)\n"
         ),
         "{report}"
     );
