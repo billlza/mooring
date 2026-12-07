@@ -23,7 +23,8 @@ use std::collections::BTreeMap;
 use mooring_model::UnixTime;
 use serde::Deserialize;
 
-use super::{DisputeRecord, GrantRecord, OrderTerms, Stop, v3};
+use super::v3::{self, GrantRecord};
+use super::{DisputeRecord, OrderTerms, Stop};
 use crate::payments::ids::OrderId;
 
 /// The version this module reads.
@@ -102,8 +103,8 @@ impl LedgerFile {
 }
 
 impl OrderRecord {
-    fn lift(self) -> super::OrderRecord {
-        super::OrderRecord {
+    fn lift(self) -> v3::OrderRecord {
+        v3::OrderRecord {
             order: self.order,
             terms: self.terms,
             livemode: self.livemode,

@@ -300,6 +300,10 @@ pub(crate) enum LocalError {
         "the pull token is not the 64 lower-case hexadecimal characters `mooring-portal pull-token` printed"
     )]
     PullToken(#[source] ModelError),
+    /// The key given to `portal stripe-check on` is not a restricted live
+    /// key; the error says why without echoing it.
+    #[error("the Stripe key was refused")]
+    StripeKey(#[source] mooring_model::StripeKeyError),
     /// The payment pull's files could not be read or written.
     #[error("the payment pull's files failed")]
     PaymentFiles(#[source] Box<crate::payments::PaymentFileError>),
@@ -386,6 +390,20 @@ pub(crate) enum LocalError {
     )]
     ApplyFailed {
         /// How many parts failed.
+        failures: usize,
+    },
+    /// The node applied and its confirmation is recorded, but recording a
+    /// revocation it settled, or deleting the keychain items of one, failed
+    /// for some users (design §13.5); the lines before say which. A
+    /// revocation not recorded stays pending, and the node's next apply or
+    /// the apply job's next run records it.
+    #[error(
+        "{node} is applied, but {failures} of the revocations it settled could not be recorded or left keychain items; the lines above say which"
+    )]
+    RevocationsNotRecorded {
+        /// The node applied.
+        node: NodeId,
+        /// How many revocations failed.
         failures: usize,
     },
     /// The exit site refused the interfaces resolved for it.

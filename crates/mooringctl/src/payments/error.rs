@@ -24,6 +24,12 @@ pub(crate) enum PaymentFileError {
     /// The ledger is not a payment ledger this build reads.
     #[error("payments/ledger.json is not a payment ledger this build reads")]
     Ledger(#[source] LedgerError),
+    /// The completed-page receipt is malformed.
+    #[error("payments/coverage.json is not a valid complete payment-page receipt")]
+    Coverage(#[source] serde_json::Error),
+    /// A receipt exceeded its file bound.
+    #[error("payments/coverage.json exceeds the size of a complete payment-page receipt")]
+    CoverageTooLarge,
     /// The pull is not connected, so there is nothing to change.
     #[error("the payment pull is not connected")]
     NotConnected,

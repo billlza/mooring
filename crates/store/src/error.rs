@@ -118,6 +118,8 @@ io_ops! {
     /// Opening or reading the payment ledger, or inspecting its directory
     /// to read it.
     ReadPaymentLedger => "read the payment ledger",
+    /// Reading the final live payment-page receipt.
+    ReadPaymentCoverage => "read payment coverage",
     /// Creating or inspecting the payments directory, to write the ledger.
     CreatePaymentsDir => "create the payments directory",
     /// Opening or reading the payment pull's settings.

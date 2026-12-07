@@ -138,6 +138,8 @@ mod portal;
 #[cfg(target_os = "macos")]
 mod prompt;
 #[cfg(target_os = "macos")]
+mod revocation;
+#[cfg(target_os = "macos")]
 mod router;
 #[cfg(target_os = "macos")]
 mod runtime;
@@ -162,6 +164,8 @@ mod user_history;
 mod user_make_up;
 #[cfg(target_os = "macos")]
 mod user_quota;
+#[cfg(target_os = "macos")]
+mod user_revoke;
 
 use std::io;
 use std::process::ExitCode;
@@ -210,6 +214,7 @@ fn main() -> ExitCode {
         portal_agreement: mooring_model::PortalAgreement::SHIPPED,
         abuse_guard: mooring_model::AbuseGuardAgreement::SHIPPED,
         portal: &curl,
+        expiry_revocation: mooring_model::ExpiryRevocation::SHIPPED,
     };
     let code = run(
         cli.command,
