@@ -28,6 +28,7 @@ use crate::app::Env;
 use crate::daemon::deployed::ENGINES_DIRECTORY;
 use crate::error::LocalError;
 use crate::node::engines::pinned_catalog;
+use crate::user::Start;
 use crate::user_spares::NewUser;
 
 /// What a node's next apply does for the user.
@@ -35,6 +36,8 @@ use crate::user_spares::NewUser;
 enum NextApply {
     /// It adds the user's clients to the running Xray.
     AddsLive,
+    /// An unpaid user takes an already prepared spare and remains unserved.
+    KeptUnpaid,
     /// The user's credentials there are new.
     Fresh,
     /// The node confirmed an older generation.
@@ -47,6 +50,7 @@ impl NextApply {
     const fn words(self) -> &'static str {
         match self {
             Self::AddsLive => "adds the user to the running Xray, with no restart",
+            Self::KeptUnpaid => "keeps the unpaid user unserved, with no restart",
             Self::Fresh => "restarts its engines: the user's credentials there are new",
             Self::Behind => {
                 "also carries changes it has not applied yet, and restarts its engines if any of them needs it"
@@ -71,6 +75,7 @@ pub(crate) fn lines(
     support: &Path,
     deployment: &Deployment,
     new: &NewUser,
+    start: Start,
 ) -> Result<Vec<String>, LocalError> {
     let mut renders: Option<Renders> = None;
     let mut lines = Vec::new();
@@ -92,7 +97,10 @@ pub(crate) fn lines(
                 None => renders.insert(Renders::read(env, support, deployment, node)?),
             };
             if renders.digest(deployment, node)? == applied.digest {
-                NextApply::AddsLive
+                match start {
+                    Start::Active => NextApply::AddsLive,
+                    Start::Unpaid => NextApply::KeptUnpaid,
+                }
             } else {
                 NextApply::OtherRender
             }

@@ -12,6 +12,7 @@ use mooring_export::{ExportErrorKind, export_secret_refs};
 use mooring_model::deployment::Bookkeeping;
 use mooring_model::node::AppliedConfig;
 use mooring_model::secret::{SecretEntry, SecretSnapshot};
+use mooring_model::user::SuspendReason;
 use mooring_model::{
     Capability, ClientLine, Deployment, DeploymentParts, NodeId, NodeLifecycle, SecretRef,
     Sha256Digest, UnixTime, User, UserId, UserPolicy, UserStatus,
@@ -65,6 +66,76 @@ fn user_refs(user: &UserId, nodes: &[&str]) -> BTreeSet<SecretRef> {
             ]
         })
         .collect()
+}
+
+/// `user add --unpaid` adds the user suspended at expiry, its expiry the
+/// time it was added: it holds the credentials an active user would, no
+/// node serves it, and the generation is bumped as for any user. Once a
+/// payment lifts the suspension, the apply job resumes the user within the
+/// hour, and the file it was given serves.
+#[test]
+fn an_unpaid_user_is_added_suspended_at_expiry_from_now() {
+    let before = fixture(|_| {});
+    let mut harness = adding(before.clone(), Some(LABEL));
+    let outcome = harness.run(&["user", "add", "--unpaid"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(outcome.stderr, "");
+    let after = store(&harness).load().unwrap().deployment;
+    let user = added(&before, &after);
+    let now = UnixTime::from_secs(NOW);
+    assert_eq!(
+        user.status,
+        UserStatus::Suspended {
+            reason: SuspendReason::Expired,
+            since: now,
+        }
+    );
+    assert_eq!(
+        user.policy,
+        UserPolicy {
+            expires_at: Some(now),
+            quota: None,
+        }
+    );
+    assert_eq!(user.label.as_str(), LABEL);
+    assert_eq!(user.client.line, ClientLine::Cfm05);
+    let held: Vec<&str> = user.per_node.keys().map(NodeId::as_str).collect();
+    assert_eq!(held, ["ams1", "lon1"]);
+    assert!(after.nodes().keys().all(|node| !user.is_served_on(node)));
+    assert_eq!(
+        harness.secrets.refs(),
+        user_refs(&user.id, &["ams1", "lon1"])
+    );
+    assert_eq!(
+        after.config_generation(),
+        before.config_generation().next().unwrap()
+    );
+    assert_eq!(
+        outcome.stdout,
+        format!(
+            "added user {id}: CFM 0.5, credentials on ams1, lon1 (no spare user was ready; the nightly apply job draws them in its window); suspended until paid (its expiry is the time it was added)\nams1: its next apply restarts its engines: the user's credentials there are new\nlon1: its next apply restarts its engines: the user's credentials there are new\nnext: `mooringctl user alias {id}`, then `node apply` each of those nodes, then `user agree`; after payment the next hourly apply can resume the user and their profile can be exported\n",
+            id = user.id
+        )
+    );
+}
+
+/// A user added unpaid is not active, so the cap on active users does not
+/// refuse it, as it refuses an active one: the apply job holds its resume
+/// back until a place is free.
+#[test]
+fn the_cap_does_not_refuse_an_unpaid_user() {
+    let full = fixture(|parts| parts.capacity.max_active_users = NonZeroU16::new(3));
+    let mut harness = adding(full.clone(), Some(LABEL));
+    let outcome = harness.run(&["user", "add", "--unpaid"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let after = store(&harness).load().unwrap().deployment;
+    assert!(matches!(
+        added(&full, &after).status,
+        UserStatus::Suspended {
+            reason: SuspendReason::Expired,
+            ..
+        }
+    ));
 }
 
 /// The new user is active on a CFM 0.5 client, holds credentials on every
@@ -695,4 +766,20 @@ fn a_spare_s_credentials_left_behind_still_report_the_user() {
         )
     );
     assert_eq!(harness.secrets.refs(), keychain);
+}
+
+#[test]
+fn an_unpaid_user_taking_a_prepared_spare_is_not_advertised_as_open() {
+    let (initial, mut harness) = adding_with_spares(|_| {});
+    let result = harness.run(&["user", "add", "--unpaid"]);
+    assert_eq!(result.code, 0, "{}", result.stderr);
+    let after = store(&harness).load().unwrap().deployment;
+    let user = added(&initial, &after);
+    assert!(after.nodes().keys().all(|node| !user.is_served_on(node)));
+    assert!(
+        result
+            .stdout
+            .contains("lon1: its next apply keeps the unpaid user unserved, with no restart")
+    );
+    assert!(!result.stdout.contains("adds the user to the running Xray"));
 }
