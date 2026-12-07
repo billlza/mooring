@@ -2,9 +2,10 @@
 
 //! The apply job's node applies (design §13.6): every node that confirmed
 //! a generation older than the deployment's, by id, each as `node apply`
-//! does it, through the exit's egress as the daemon resolves it
-//! (`exit_interfaces`) and with the engines in the support directory, as
-//! the daemon runs them. A node not yet applied, or leaving, is not
+//! does it, restarting only as the run allows, through the exit's egress as
+//! the daemon resolves it (`exit_interfaces`) and with the engines in the
+//! support directory, as the daemon runs them. A node not yet applied, or
+//! leaving, is not
 //! applied: its first apply is the operator's (design §13.2). A node that
 //! cannot be reached, or whose apply fails, is reported, naming no user
 //! ([`NodeFailure`]), and the next one runs; an egress that does not
@@ -14,6 +15,7 @@
 use std::io::Write;
 use std::path::Path;
 
+use mooring_agent_proto::Restarts;
 use mooring_model::node::{AppliedConfig, NodeLifecycle};
 use mooring_model::{Deployment, NodeId, UnixTime};
 use mooring_store::Store;
@@ -56,14 +58,15 @@ pub(super) fn at_generation(deployment: &Deployment) -> Vec<(&NodeId, &AppliedCo
         .collect()
 }
 
-/// Applies every node behind the state's generation as it is now, writing
-/// each apply's progress to `progress` and handing each outcome, with the
-/// time it ended, to `done`.
+/// Applies every node behind the state's generation as it is now,
+/// restarting only as `restarts` allows, writing each apply's progress to
+/// `progress` and handing each outcome, with the time it ended, to `done`.
 pub(super) fn apply_behind(
     env: &mut Env<'_>,
     progress: &mut dyn Write,
     store: &Store,
     support: &Path,
+    restarts: Restarts,
     done: &mut dyn FnMut(&NodeOutcome, UnixTime) -> Result<(), CommandError>,
 ) -> Result<Vec<NodeOutcome>, CommandError> {
     let deployment = load(store)?.deployment;
@@ -84,7 +87,8 @@ pub(super) fn apply_behind(
     for node in behind {
         let result = match &egress {
             Ok(interface) => {
-                match crate::node::apply::apply(env, progress, &node, interface, &engines) {
+                match crate::node::apply::apply(env, progress, &node, interface, &engines, restarts)
+                {
                     Ok(()) => NodeResult::Applied,
                     Err(error) => NodeResult::Failed {
                         error: failure(&error),

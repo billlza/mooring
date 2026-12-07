@@ -13,6 +13,7 @@ mod app;
 mod apply;
 mod apply_hourly;
 mod apply_job;
+mod apply_restarts;
 mod canary;
 mod cancel;
 mod capacity;

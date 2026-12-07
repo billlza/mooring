@@ -48,6 +48,10 @@
 //!    confirmed generation is older than the deployment's, by id, through
 //!    the exit's egress as the daemon resolves it, with the engines in the
 //!    support directory; one that fails is reported, and the next one runs.
+//!    They may restart what serves users inside the window only (design
+//!    §13.6): `apply --now` outside it applies only what the running
+//!    engines take as they run, and a node whose change needs a restart is
+//!    refused, changing nothing, and reported.
 //!    Each reads every secret the deployment requires. `--pending` reads
 //!    them as the daemon does (`daemon::secrets`): a read the keychain has
 //!    not answered within 3 s, as after a new build while macOS asks at
@@ -76,6 +80,7 @@ use std::os::fd::BorrowedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use mooring_agent_proto::Restarts;
 use mooring_daemon_core::apply::in_window;
 use mooring_macsys::MacsysError;
 use mooring_store::Store;
@@ -170,7 +175,12 @@ pub(crate) fn apply(
                 report::write_lines(out, &policy.lines(), &removals.lines())?;
                 report::write_lines(out, &[spares.line(), drift.line()], &[])?;
             }
-            let nodes = apply_nodes(env, out, json, &store, &support, &mut log)?;
+            let restarts = if in_window(now) {
+                Restarts::Allowed
+            } else {
+                Restarts::Refused
+            };
+            let nodes = apply_nodes(env, out, json, &store, &support, restarts, &mut log)?;
             Form::Full {
                 removals,
                 spares,
@@ -182,10 +192,17 @@ pub(crate) fn apply(
             if !json {
                 report::write_lines(out, &policy.lines(), &[])?;
             }
-            // A node's engines restart during the day only for a user just
-            // resumed: a node left behind otherwise waits for the night.
+            // An hourly resume only requests changes the live engines can take.
             let nodes = if policy.resumed_any() {
-                Some(apply_nodes(env, out, json, &store, &support, &mut log)?)
+                Some(apply_nodes(
+                    env,
+                    out,
+                    json,
+                    &store,
+                    &support,
+                    Restarts::Refused,
+                    &mut log,
+                )?)
             } else {
                 None
             };
@@ -220,11 +237,12 @@ fn apply_nodes(
     json: bool,
     store: &Store,
     support: &Path,
+    restarts: Restarts,
     log: &mut RotatingLog,
 ) -> Result<Vec<NodeOutcome>, CommandError> {
     let mut progress = Vec::new();
     let sink: &mut dyn Write = if json { &mut progress } else { out };
-    nodes::apply_behind(env, sink, store, support, &mut |node, at| {
+    nodes::apply_behind(env, sink, store, support, restarts, &mut |node, at| {
         say_as(log, at, "apply", &node.log_line())
     })
 }

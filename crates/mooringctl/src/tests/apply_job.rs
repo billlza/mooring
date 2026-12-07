@@ -11,7 +11,7 @@ use std::fs::{self, OpenOptions, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use mooring_agent_proto::{Generation, LineRequest, RequestKind, Response};
+use mooring_agent_proto::{Generation, LineRequest, RequestKind, Response, Restarts};
 use mooring_model::node::{AppliedConfig, NodeLifecycle};
 use mooring_model::removal::ForgottenUser;
 use mooring_model::secret::{SecretEntry, SecretRef, SecretSnapshot};
@@ -675,11 +675,9 @@ fn the_json_outcome_names_each_part() {
     assert_eq!(outcome.stdout.lines().count(), 1);
 }
 
-/// A node behind is applied by the job, as `node apply` applies it; the
-/// node up to date, at the deployment's generation and on the bundle this
-/// build renders for it, is not asked.
-#[test]
-fn a_node_behind_is_applied() {
+/// The job's harness with ams1 up to date and lon1 a generation behind,
+/// which answers its `Apply` with `Unchanged`.
+fn lon1_behind() -> Harness {
     let deployment = fixture(|parts| {
         parts.config_generation = ConfigGeneration::new(2).unwrap();
         for node in &mut parts.nodes {
@@ -691,7 +689,7 @@ fn a_node_behind_is_applied() {
         }
     });
     let deployment = confirmed_as_rendered(with_ready_spares(deployment), &spare_secrets());
-    let mut harness = job_as_is(deployment);
+    let harness = job_as_is(deployment);
     let engines = harness.support_dir().join(ENGINES_DIRECTORY);
     let (_, header) = bundle_and_header(&harness, &engines, &self::deployment(&harness));
     script_hello_and_blobs(&harness, header.blobs());
@@ -705,6 +703,42 @@ fn a_node_behind_is_applied() {
             generation: Generation::new(2),
         })),
     );
+    harness
+}
+
+/// The job's node applies may restart inside its window only: `apply
+/// --now` outside it refuses restarts, as `node apply` does unless told.
+#[test]
+fn the_job_allows_restarts_inside_its_window_only() {
+    for (now, allowed) in [
+        (NOW, Restarts::Allowed),
+        (NOW - 7 * 3600, Restarts::Refused),
+        (NOW - 5 * 60 - 1, Restarts::Refused),
+        (NOW - 5 * 60, Restarts::Allowed),
+        (NOW + 25 * 60 - 1, Restarts::Allowed),
+        (NOW + 25 * 60, Restarts::Refused),
+    ] {
+        let mut harness = lon1_behind();
+        harness.now.set(now);
+        let outcome = harness.run(&["apply", "--now"]);
+        assert_eq!(outcome.code, 0, "{now}: {}", outcome.stderr);
+        let seen = harness.nodes.seen.borrow();
+        let sent: Vec<Restarts> = seen
+            .iter()
+            .filter_map(|(_, sent)| match sent {
+                Sent::Request(LineRequest::Apply { restarts, .. }) => Some(*restarts),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [allowed], "{now}");
+    }
+}
+
+/// A node behind is applied by the job, as `node apply` applies it; the
+/// node up to date is not asked.
+#[test]
+fn a_node_behind_is_applied() {
+    let mut harness = lon1_behind();
     let outcome = harness.run(&["apply", "--now"]);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     assert!(harness.nodes.script.borrow().is_empty());
@@ -1404,13 +1438,19 @@ fn a_node_on_another_builds_bundle_is_applied_in_the_window() {
     let applies: Vec<&Sent> = seen
         .iter()
         .map(|(_, sent)| sent)
-        .filter(|sent| matches!(sent, Sent::Request(LineRequest::Apply(_))))
+        .filter(|sent| matches!(sent, Sent::Request(LineRequest::Apply { .. })))
         .collect();
     assert_eq!(
         applies,
         [
-            &Sent::Request(LineRequest::Apply(Box::new(ams1_header))),
-            &Sent::Request(LineRequest::Apply(Box::new(lon1_header))),
+            &Sent::Request(LineRequest::Apply {
+                bundle: Box::new(ams1_header),
+                restarts: Restarts::Allowed
+            }),
+            &Sent::Request(LineRequest::Apply {
+                bundle: Box::new(lon1_header),
+                restarts: Restarts::Allowed
+            }),
         ]
     );
     drop(seen);
