@@ -949,8 +949,9 @@ pub struct RouterSettings {
     pub insight_active: bool,
 }
 
-/// A setting the M7 reports on that the exit needs off: its Wi-Fi radio,
-/// offloads and UPnP (design §2), and NETGEAR Insight, a cloud control
+/// Enabled M7 settings shown to the operator. The Wi-Fi radio can coexist
+/// with wired egress; hotspot traffic can bypass this Mac's meter. The
+/// other advisories cover offloads, UPnP and NETGEAR Insight, a cloud control
 /// path to the uplink (§15.6). Each is reported, never acted on (§15.6 rule
 /// 8). NETGEAR Analytics is read and shown, but the design asks nothing of
 /// it, so it is not one.

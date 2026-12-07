@@ -160,18 +160,14 @@ struct RouterUnavailableView: View {
 struct RouterStatusForm: View {
     let polledAt: UnixTime
     let status: RouterStatus
-    /// The settings the exit needs off that are on, as the daemon says.
+    /// Current M7 settings that warrant an operator advisory.
     let advisories: [RouterAdvisory]
 
     var body: some View {
         Group {
             if !advisories.isEmpty {
                 Section {
-                    Label(
-                        "On: \(advisories.names). The exit needs these off; turn them off in the M7's web interface.",
-                        systemImage: "exclamationmark.triangle.fill"
-                    )
-                    .foregroundStyle(.orange)
+                    RouterAdvisoryNotice(advisories: advisories)
                 }
             }
             switch status.radio {
@@ -388,6 +384,21 @@ func spanText(_ seconds: UInt64) -> Text {
 private extension WifiApStatus {
     var displayName: String {
         self == .unrecognized ? String(localized: "Unrecognized firmware state") : wire
+    }
+}
+
+struct RouterAdvisoryNotice: View {
+    let advisories: [RouterAdvisory]
+
+    var body: some View {
+        if advisories.contains(.wifiRadioOn) {
+            Label("The M7 hotspot can stay on with a wired exit. This Mac may miss data used by hotspot clients.", systemImage: "wifi").foregroundStyle(.secondary)
+        }
+        let keepOff = advisories.filter { $0 != .wifiRadioOn }
+        if !keepOff.isEmpty {
+            Label("Keep \(keepOff.names) off on the M7.", systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+        }
     }
 }
 
