@@ -82,4 +82,7 @@ jobs:
             cat "$work/listings/$set.json"; echo
           done
           sudo ip netns delete mooring-lane
+          guarded=$(sed '1,/^---$/d' contract/golden/1-node-1-user/vps-lon1-xray.json.snap |
+            jq -er '.outbounds[] | select(.tag | startswith("exit-198.")) | .sendThrough')
+          sudo bash .github/scripts/guard-traffic.sh "$work/ruleset.nft" "$guarded"
           MOORING_NFT_LISTINGS="$work/listings" cargo test -p mooring-agent --locked -- --ignored --exact tests::abuse::sets::real_nft_listings_are_read
