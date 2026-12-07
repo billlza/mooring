@@ -55,6 +55,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq nftables
           sudo useradd --system --no-create-home mooring-xray
+          sudo useradd --system --no-create-home mooring-watch
           sudo useradd --system --no-create-home mooring-hy2
           nft --version
           work="$(mktemp -d)"

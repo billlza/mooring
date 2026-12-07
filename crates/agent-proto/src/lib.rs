@@ -68,6 +68,7 @@ mod profile;
 mod report;
 mod request;
 mod response;
+mod restarts;
 mod role;
 mod runtime;
 mod scalar;
@@ -131,6 +132,7 @@ pub use report::{
 };
 pub use request::{LineRequest, Request, RequestKind};
 pub use response::{HelloInfo, Reply, Response, ResponseKind, TxnStage, TxnState};
+pub use restarts::{RestartNeed, Restarts};
 pub use role::{AGENT_CURRENT_PATH, Role};
 pub use scalar::{Generation, PortRange, UnixTime};
 pub use series::{
@@ -148,7 +150,7 @@ pub use usage::{
 };
 pub use vps::{
     EXIT_ROUTE_TABLE, EXIT_RULE_PRIORITY, EngineUser, NFT_GATE_SET, NFT_TABLE, NftCounter,
-    STATE_GROUP, VIEWER_ACCOUNT, WATCH_ACCOUNT, WG_INTERFACE,
+    STATE_GROUP, TARGET_CHECK_ACCOUNT, VIEWER_ACCOUNT, WATCH_ACCOUNT, WG_INTERFACE,
 };
 pub use watch::{
     ACCOUNTING_INTERVAL_SECS, DISK_LOW_FREE_BYTES, DISK_LOW_FREE_PERCENT, GATE_SET_REREAD_SECS,
@@ -159,8 +161,11 @@ pub use watch::{
 };
 
 /// The protocol version this crate speaks, reported in
-/// [`HelloInfo::protocol`].
-pub const PROTOCOL: u32 = 3;
+/// [`HelloInfo::protocol`]. Version 3 (2026-11-15, design §13.6) gave
+/// [`LineRequest::Apply`] its [`Restarts`]: an agent of version 2 cannot
+/// decode the request, so the Mac sends it to none.
+/// Version 4 adds the abuse records and cuts requests and guarded-user watch configuration.
+pub const PROTOCOL: u32 = 4;
 
 /// The frozen self-test success marker used by the upgrade core. This
 /// remains version 1 so an already deployed protocol-1 agent can validate

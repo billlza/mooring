@@ -142,11 +142,11 @@ fn a_new_users_id_is_drawn_clear_of_every_users_source_address() {
     );
     let mut draws = vec![twin.clone(), fresh.clone()].into_iter();
     assert_eq!(
-        fresh_user_id_from(&deployment, || Ok(draws.next().unwrap())).unwrap(),
+        fresh_user_id_from(&deployment, &[], || Ok(draws.next().unwrap())).unwrap(),
         fresh
     );
     let mut count = 0;
-    let refused = fresh_user_id_from(&deployment, || {
+    let refused = fresh_user_id_from(&deployment, &[], || {
         count += 1;
         Ok(twin.clone())
     })

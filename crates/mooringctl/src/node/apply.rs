@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `node apply <id> --interface <bsd> --engines <dir>` (design §11.2,
-//! §13.2 step 5): renders the node's bundle for the current generation,
-//! uploads the blobs it lacks, runs the transaction, confirms it from a new
-//! session and records what the node confirmed (`Bookkeeping::Applied`).
+//! `node apply <id> --interface <bsd> --engines <dir> [--restart]` (design
+//! §11.2, §13.2 step 5): renders the node's bundle for the current
+//! generation, uploads the blobs it lacks, runs the transaction, confirms
+//! it from a new session and records what the node confirmed
+//! (`Bookkeeping::Applied`). The transaction restarts what serves users
+//! only as its `Restarts` allows (design §13.6): an agent that cannot be
+//! told is refused before anything is uploaded, and a change the node
+//! refuses for a restart it needs is named with the two ways on.
 //! Then it records each revocation the node's confirmation settles (design
 //! §13.5, [`crate::revocation`]): the bundle left out every user pending
 //! revocation, so their credentials on the node go from the keychain once
@@ -15,7 +19,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mooring_agent_proto::{
-    Generation, LineRequest, PROTOCOL, RequestKind, Response, TxnStage, TxnState,
+    AgentError, Generation, LineRequest, PROTOCOL, RequestKind, Response, Restarts, TxnStage,
+    TxnState,
 };
 use mooring_model::iface::BsdName;
 use mooring_model::node::AppliedConfig;
@@ -65,8 +70,9 @@ pub(crate) fn apply(
     node: &NodeId,
     interface: &BsdName,
     engines: &Path,
+    restarts: Restarts,
 ) -> Result<(), CommandError> {
-    transact(env, out, node, interface, engines)?;
+    transact(env, out, node, interface, engines, restarts)?;
     let store = Store::new(support_dir(env)?);
     let at = (env.clock)()?;
     let commits = revocation::commit(&store, env.secrets, at, Some(node))?;
@@ -94,6 +100,7 @@ pub(crate) fn transact(
     node: &NodeId,
     interface: &BsdName,
     engines: &Path,
+    restarts: Restarts,
 ) -> Result<(), CommandError> {
     let store = Store::new(support_dir(env)?);
     let state = load(&store)?;
@@ -132,7 +139,10 @@ pub(crate) fn transact(
         bundle.digest()
     )
     .map_err(output)?;
-    let reply = session.request(&LineRequest::Apply(Box::new(header)))?;
+    let reply = session.request(&LineRequest::Apply {
+        bundle: Box::new(header),
+        restarts,
+    })?;
     let generation = match reply {
         Response::TxnLaunched { generation } => {
             wait_for_confirm(session.as_mut(), out, generation, POLL, MAX_WAIT)?;
@@ -177,8 +187,9 @@ pub(crate) fn transact(
 
 /// Reads the transaction's state every `poll` ([`POLL`] for `node apply`)
 /// until it awaits confirmation, printing each new stage; a failed or
-/// reverted transaction is the error, and so is one still running after
-/// `max_wait` ([`MAX_WAIT`]).
+/// reverted transaction is the error, one refused for a restart it needs
+/// named as such, and so is one still running after `max_wait`
+/// ([`MAX_WAIT`]).
 pub(crate) fn wait_for_confirm(
     session: &mut dyn NodeSession,
     out: &mut dyn Write,
@@ -223,6 +234,15 @@ pub(crate) fn wait_for_confirm(
             TxnState::Reverted => {
                 return Err(LocalError::TxnReverted {
                     generation: generation.get(),
+                }
+                .into());
+            }
+            TxnState::Failed {
+                error: AgentError::RestartNotAllowed { needs },
+            } => {
+                return Err(LocalError::RestartNotAllowed {
+                    generation: generation.get(),
+                    needs,
                 }
                 .into());
             }

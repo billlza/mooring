@@ -211,15 +211,16 @@ fn files(
 ) -> Result<Files, RenderError> {
     let id = &node.id;
     let NodeAddress::Public(vps4) = site.address;
-    let served = served::served(deployment, node, secrets, guard)?;
-    let user_exits = served::user_exits(id, &served)?;
+    let identities = served::identities(deployment, node, secrets, guard)?;
+    let user_exits = served::user_exits(id, &identities.kept)?;
     let reach = NodeReach::of(deployment)?;
     let policy = deployment.policy();
     let xray = xray::config(&xray::XrayInput {
         vps4,
         target,
         private_key: secrets.reality_private(id)?,
-        served: &served,
+        kept: &identities.kept,
+        served: &identities.served,
         user_exits: &user_exits,
         reach: &reach,
         policy,
@@ -240,7 +241,7 @@ fn files(
         listeners,
         certificate: &node.hy2.certificate,
         key: secrets.hy2_key(id)?,
-        served: &served,
+        kept: &identities.kept,
     });
     let wg = wg::WgExitInput {
         index: node.wg_index,
@@ -273,8 +274,7 @@ fn files(
         watch: RenderedFile::new(encode::json(&watch::config(
             node,
             target,
-            &served,
-            &user_exits,
+            &identities.served,
         )?)?),
         viewer_keys: RenderedFile::new(viewers::file(deployment.viewers())?),
     })

@@ -7,7 +7,7 @@ use mooring_agent_proto::{AbuseGuardVersion, Inbound, TargetHost, WatchConfig, W
 use mooring_model::node::Node;
 use mooring_model::target::TargetSpec;
 
-use super::served::{Served, UserExit};
+use super::served::{Identity, Served, opaque};
 use crate::error::{RenderError, WireField};
 
 /// Builds `watch.json` for `node` with its REALITY `target`, the
@@ -18,7 +18,6 @@ pub(crate) fn config(
     node: &Node,
     target: &TargetSpec,
     served: &[Served],
-    user_exits: &[UserExit],
 ) -> Result<WatchConfig, RenderError> {
     let keepalive_secs = node.wg.keepalive.non_zero_seconds();
     let host = TargetHost::new(target.host().as_str()).map_err(|_| RenderError::WireValue {
@@ -38,8 +37,14 @@ pub(crate) fn config(
             host,
             ipv4: target.ipv4().get(),
         },
-        emails,
         abuse_guard: AbuseGuardVersion::CURRENT,
-        guarded_users: user_exits.iter().map(|exit| exit.user.clone()).collect(),
+        guarded_users: served
+            .iter()
+            .filter_map(|entry| match &entry.identity {
+                Identity::User(user) if entry.guarded => Some(opaque(user)),
+                _ => None,
+            })
+            .collect::<Result<_, _>>()?,
+        emails,
     })
 }

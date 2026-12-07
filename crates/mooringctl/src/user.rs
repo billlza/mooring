@@ -5,7 +5,7 @@
 //! makes `user export` require, `user export`, and `user export-profiles`,
 //! the portal's bundle of every served user's file (design §9.5).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 
@@ -15,12 +15,10 @@ use mooring_export::{
 };
 use mooring_keys::credentials;
 use mooring_model::ids::MAX_LABEL_CHARS;
-use mooring_model::node::NodeLifecycle;
-use mooring_model::secret::SecretEntry;
 use mooring_model::{
     AgreementRecord, AgreementVersion, Bookkeeping, CalendarDate, Capability, ClientLine,
-    ClientProfile, Deployment, DeploymentParts, LocalLabel, ModelError, NodeId, StateV3,
-    SuspendReason, User, UserId, UserNodePublic, UserPolicy, UserStatus,
+    ClientProfile, Deployment, DeploymentParts, LocalLabel, ModelError, NodeId, StateV4,
+    SuspendReason, User, UserId, UserPolicy, UserStatus,
 };
 use mooring_store::{Store, StoreError, read_snapshot, update_config_with_secrets};
 
@@ -29,7 +27,8 @@ use crate::cli::SuspendArg;
 use crate::error::{CommandError, LocalError};
 use crate::export_file;
 use crate::prompt::{Console, Line};
-use crate::state::{load, output, refused_change, state_change, store_failure};
+use crate::state::{load, model_change, output, refused_change, state_change, store_failure};
+use crate::{user_opening, user_spares};
 
 /// The most bytes read for a label: [`MAX_LABEL_CHARS`] characters of at
 /// most four UTF-8 bytes each.
@@ -54,14 +53,16 @@ pub(crate) enum Start {
     Unpaid,
 }
 
-/// `user add [--client cfm05|cfm04] [--mlkem] [--unpaid]` (design §9.4,
-/// §15.3): adds a user on `line`, active or, with `--unpaid`, suspended at
-/// expiry as of the time it is added, with fresh credentials (a short id,
-/// a VLESS UUID, a Hysteria2 password and a loopback UUID) on every node
+/// `user add [--client cfm05|cfm04] [--mlkem] [--unpaid]` (design §9.4, §13.6,
+/// §15.3): adds a user on `line`, suspended at expiry until paid with `--unpaid`, with credentials (a short id, a
+/// VLESS UUID, a Hysteria2 password and a loopback UUID) on every node
 /// that is not retiring, so that the user holds every node it can be
-/// served by. The label is read at the terminal, never from an argument,
-/// which the shell history would keep, and is never printed. The user has
-/// no alias and no agreement record yet.
+/// served by. The user takes the spare user with the lowest id, and with
+/// it the spare's credentials, which the nodes' engines already hold
+/// (`user_spares::new_user`); with no spare ready it has a fresh id and
+/// fresh credentials. The label is read at the terminal, never from an
+/// argument, which the shell history would keep, and is never printed.
+/// The user has no alias and no agreement record yet.
 ///
 /// A Mac with no deployment, or a state that cannot be read, is refused
 /// before the label is asked for. The label may wait as long as the
@@ -72,17 +73,19 @@ pub(crate) enum Start {
 /// (`UnknownNode`), after the label was typed. An unpaid user's time is
 /// read then too.
 ///
-/// The credentials are written to the keychain before the state that
-/// references them (`update_config_with_secrets`); the model refuses an
-/// active user over the cap, and then nothing is written. An unpaid user
-/// is not active, so the cap holds back its resume, not its addition.
-/// Adding a user is a configuration change, so every node needs `node
-/// apply` before the user's file can be exported; for an unpaid user that
-/// apply serves no one new, and nothing restarts. An active user's
-/// acceptance of a revision that states the abuse guard is a configuration
-/// change too ([`agree`]), so the next steps printed for an active user put
-/// `user agree` before the apply, which then covers both; an unpaid user's
-/// acceptance is bookkeeping, before or after the apply.
+/// The credentials minted are written to the keychain before the state
+/// that references them (`update_config_with_secrets`); the model refuses
+/// an active user over the cap, and then nothing is written. A taken spare's
+/// credentials on a retiring node are deleted after the commit: should
+/// that fail, the user is added and reported all the same, and the
+/// command fails with `StateCommitted`. Adding a user is a
+/// configuration change, so every node needs `node apply` before the
+/// user's file can be exported. Each applied node's line says whether that
+/// apply opens the user without restarting the node's engines
+/// ([`user_opening::lines`]), decided before the add: a deployment whose
+/// secrets cannot be read or that cannot be rendered refuses it, with
+/// nothing written.
+/// When agreement acceptance changes the guard routes, the nodes also need those routes applied.
 pub(crate) fn add(
     env: &mut Env<'_>,
     out: &mut dyn Write,
@@ -102,38 +105,12 @@ pub(crate) fn add(
     load(&store)?;
     let label = read_label(env.console)?;
     let state = load(&store)?;
-    let id = fresh_user_id(&state.deployment)?;
-    let mut per_node = BTreeMap::new();
-    let mut secrets = Vec::new();
-    for node in state.deployment.nodes().values().filter(|node| {
-        matches!(
-            node.lifecycle,
-            NodeLifecycle::Planned | NodeLifecycle::Adopted { .. } | NodeLifecycle::Applied { .. }
-        )
-    }) {
-        per_node.insert(
-            node.id.clone(),
-            UserNodePublic {
-                short_id: credentials::short_id().map_err(LocalError::Keys)?,
-            },
-        );
-        secrets.push(SecretEntry::UserVlessUuid(
-            id.clone(),
-            node.id.clone(),
-            credentials::credential_uuid().map_err(LocalError::Keys)?,
-        ));
-        secrets.push(SecretEntry::UserHy2Password(
-            id.clone(),
-            node.id.clone(),
-            credentials::password().map_err(LocalError::Keys)?,
-        ));
-        secrets.push(SecretEntry::UserLoopUuid(
-            id.clone(),
-            node.id.clone(),
-            credentials::credential_uuid().map_err(LocalError::Keys)?,
-        ));
-    }
-    let nodes = per_node
+    let deployment = &state.deployment;
+    let new = user_spares::new_user(deployment)?;
+    let openings = user_opening::lines(env, store.dir(), deployment, &new, start)?;
+    let id = new.id.clone();
+    let nodes = new
+        .per_node
         .keys()
         .map(NodeId::as_str)
         .collect::<Vec<_>>()
@@ -159,45 +136,69 @@ pub(crate) fn add(
         label,
         client: ClientProfile { line, capabilities },
         status,
-        per_node,
+        per_node: new.per_node.clone(),
         policy,
         alias: None,
         agreement: None,
     };
-    update_config_with_secrets(
+    let takes_spare = new.takes_spare;
+    let cleanup = match update_config_with_secrets(
         &store,
         env.secrets,
-        state.deployment.config_generation(),
-        secrets,
+        deployment.config_generation(),
+        new.secrets,
         |mut parts| {
+            if takes_spare {
+                parts.take_spare(&id)?;
+            }
             parts.users.push(user);
-            Ok(parts)
+            Ok::<_, ModelError>(parts)
         },
     )
-    .map_err(state_change)?;
+    .map_err(model_change)
+    {
+        Ok(_) => None,
+        Err(LocalError::StateCommitted(failure)) => Some(failure),
+        Err(error) => return Err(error.into()),
+    };
     let held = if nodes.is_empty() {
         "no credentials yet: no node is active".to_owned()
     } else {
         format!("credentials on {nodes}")
     };
-    let (unpaid, then) = match start {
-        Start::Active => (
-            "",
-            "`user agree`, then `node apply` each of those nodes, then `user export`",
-        ),
+    let spares = if takes_spare {
+        format!(
+            "a spare user, {} left",
+            deployment.spares().len().saturating_sub(1)
+        )
+    } else {
+        "no spare user was ready; the nightly apply job draws them in its window".to_owned()
+    };
+    let (unpaid, next) = match start {
+        Start::Active => ("", "then `user export`"),
         Start::Unpaid => (
             "; suspended until paid (its expiry is the time it was added)",
-            "`node apply` each of those nodes (nothing restarts: no node serves the user yet), then `user agree` and `user export`; once the user's payment is granted, the apply job resumes them at its next hourly run",
+            "after payment the next hourly apply can resume the user and their profile can be exported",
         ),
     };
-    out.write_all(
-        format!(
-            "added user {id}: {}, {held}{unpaid}\nnext: `mooringctl user alias {id}`, then {then}\n",
-            line_name(line)
-        )
-        .as_bytes(),
-    )
-    .map_err(output)
+    let mut lines = vec![format!(
+        "added user {id}: {}, {held} ({spares}){unpaid}",
+        line_name(line)
+    )];
+    lines.extend(openings);
+    lines.push(format!(
+        "next: `mooringctl user alias {id}`, then `user agree`, then `node apply` each of those nodes, {next}"
+    ));
+    // The user is added. Keychain items its change left behind, a taken
+    // spare's on a retiring node, are the failure to report, whatever
+    // becomes of the lines that say it is done.
+    let written = out
+        .write_all(format!("{}\n", lines.join("\n")).as_bytes())
+        .map_err(output);
+    match cleanup {
+        None => written,
+        Some(failure) => Err(LocalError::StateCommitted(failure).into()),
+    }
 }
 
 /// Reads the user's label at the terminal; it is never taken from an
@@ -265,26 +266,37 @@ const USER_ID_DRAWS: usize = 16;
 /// ([`mooring_agent_proto::user_source`]) no user of `deployment` has,
 /// whatever their status, so the renderer never meets two served users
 /// sharing one (`UserSourceCollision`).
-fn fresh_user_id(deployment: &Deployment) -> Result<UserId, LocalError> {
-    fresh_user_id_from(deployment, || {
+pub(crate) fn fresh_user_id(
+    deployment: &Deployment,
+    pending: &[mooring_model::SpareUser],
+) -> Result<UserId, LocalError> {
+    fresh_user_id_from(deployment, pending, || {
         credentials::user_id().map_err(LocalError::Keys)
     })
 }
 
-/// [`fresh_user_id`] with the ids drawn by `draw`.
+/// Draw an id whose routed source is free across existing users, reserved
+/// spares and the other spares drawn in the same uncommitted top-up.
 pub(crate) fn fresh_user_id_from(
     deployment: &Deployment,
+    pending: &[mooring_model::SpareUser],
     mut draw: impl FnMut() -> Result<UserId, LocalError>,
 ) -> Result<UserId, LocalError> {
     let source = |user: &UserId| {
         mooring_agent_proto::OpaqueUserId::new(user.as_str())
             .map(|opaque| mooring_agent_proto::user_source(&opaque))
-            .ok()
+            .map_err(|_| LocalError::NoFreeUserSource)
     };
-    let taken: BTreeSet<_> = deployment.users().keys().filter_map(source).collect();
+    let taken = deployment
+        .users()
+        .keys()
+        .chain(deployment.spares().keys())
+        .chain(pending.iter().map(|spare| &spare.id))
+        .map(source)
+        .collect::<Result<BTreeSet<_>, _>>()?;
     for _ in 0..USER_ID_DRAWS {
         let id = draw()?;
-        if source(&id).is_some_and(|address| !taken.contains(&address)) {
+        if !taken.contains(&source(&id)?) {
             return Ok(id);
         }
     }
@@ -341,7 +353,7 @@ pub(crate) fn resume(
 /// [`LocalError::UserTransition`], and the cap's is the store's.
 fn change_status(
     store: &Store,
-    state: &StateV3,
+    state: &StateV4,
     user: &UserId,
     transition: impl Fn(&mut User) -> Result<(), ModelError>,
 ) -> Result<(), CommandError> {
@@ -373,9 +385,8 @@ fn change_status(
 /// (`env.abuse_guard`, design §11.8) changes every bundle that serves the
 /// user, so it is a configuration change: the generation is bumped, and
 /// each node the user holds covers them from its next `node apply`. A
-/// user served nowhere, an unpaid one included, is in no bundle, so their
-/// acceptance is the record, and the change that serves them again covers
-/// them (`AbuseGuardAgreement::acceptance_changes_bundles`). Either way the
+/// suspended identity may already be held in a start-time routing file.
+/// Its first covered acceptance stages its route without admitting it (`AbuseGuardAgreement::acceptance_changes_bundles`). Either way the
 /// store refuses a revoking or revoked user, an older revision and an
 /// unknown user, and then changes nothing.
 pub(crate) fn agree(env: &Env<'_>, out: &mut dyn Write, user: &UserId) -> Result<(), CommandError> {

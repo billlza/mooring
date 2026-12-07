@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
+use mooring_agent_proto::ManagedFile;
 use mooring_export::{ExportFormat, export_user};
 use mooring_fixtures::{FIXTURE_NOW, Fixture};
 use mooring_model::node::{AppliedConfig, NodeLifecycle};
@@ -247,36 +248,75 @@ fn recording_an_agreement_changes_no_bundle_and_no_export() {
     assert_eq!(exports, (4, 6));
 }
 
-/// A user served nowhere, suspended at expiry as one added before their
-/// first payment is, is in no bundle, so their acceptance of the revision
-/// that states the abuse guard changes none, under the open gate too: the
-/// model records it as bookkeeping (design §11.8). Their export, refused
-/// before for want of an acceptance, can be made after.
+/// An unpaid identity with credentials can have its guarded route staged
+/// before it pays. Both ingress client lists and active watch coverage
+/// must still exclude it until the paid activation.
 #[test]
-fn a_suspended_users_agreement_changes_no_bundle_under_the_open_gate() {
+fn preparing_a_suspended_users_guard_never_admits_or_monitors_that_user() {
     let fixture = mooring_fixtures::two_nodes_three_users().unwrap();
     let unpaid = edit(&fixture.deployment, |parts| {
         parts.users[0].agreement = None;
-        parts.users[0].status = UserStatus::Suspended {
-            reason: SuspendReason::Expired,
-            since: FIXTURE_NOW,
-        };
+        parts.users[0]
+            .suspend(SuspendReason::Expired, FIXTURE_NOW)
+            .unwrap();
         parts.users[0].policy.expires_at = Some(FIXTURE_NOW);
     });
-    let user = unpaid.users().keys().next().unwrap().clone();
-    let exports = assert_neutral(
-        &fixture,
-        &unpaid,
-        Bookkeeping::AgreementRecorded {
-            user,
-            record: AgreementRecord {
-                version: AgreementVersion::CURRENT,
-                accepted_on: CalendarDate::parse("2026-11-25").unwrap(),
-            },
-            guard: GUARD_OPEN,
-        },
-    );
-    assert_eq!(exports, (4, 6));
+    let id = unpaid.users().keys().next().unwrap().clone();
+    let record = AgreementRecord {
+        version: AgreementVersion::CURRENT,
+        accepted_on: CalendarDate::parse("2026-11-25").unwrap(),
+    };
+    assert!(matches!(
+        unpaid.clone().record(Bookkeeping::AgreementRecorded {
+            user: id.clone(),
+            record,
+            guard: GUARD_OPEN
+        }),
+        Err(ModelError::AgreementStartsGuard { .. })
+    ));
+    let agreed = edit(&unpaid, |p| {
+        p.users[0].accept_agreement(record).unwrap();
+        p.config_generation = p.config_generation.next().unwrap();
+    });
+    for node in agreed.nodes().keys() {
+        let build = |state| bundle(state, node, &fixture.secrets, &engines(), GUARD_OPEN).unwrap();
+        let old = build(&unpaid);
+        let new = build(&agreed);
+        assert_ne!(old.digest(), new.digest());
+        for file in ManagedFile::ALL {
+            if *file != ManagedFile::XrayConfig {
+                assert_eq!(
+                    old.file(*file).expose_bytes(),
+                    new.file(*file).expose_bytes()
+                );
+            }
+        }
+        let xray: serde_json::Value =
+            serde_json::from_slice(new.file(ManagedFile::XrayConfig).expose_bytes()).unwrap();
+        for inbound in ["reality-in", "hy2-loop-in"] {
+            let entry = xray["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["tag"] == inbound)
+                .unwrap();
+            assert!(
+                entry["settings"]["clients"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|c| !c["email"].as_str().unwrap().starts_with(id.as_str()))
+            );
+        }
+        let watch: mooring_agent_proto::WatchConfig =
+            serde_json::from_slice(new.file(ManagedFile::WatchConfig).expose_bytes()).unwrap();
+        assert!(
+            watch
+                .guarded_users
+                .iter()
+                .all(|u| u.as_str() != id.as_str())
+        );
+    }
 }
 
 /// An acceptance that brings a served user under the abuse guard changes
@@ -429,9 +469,10 @@ fn recording_the_carrier_changes_no_bundle_and_no_export() {
 }
 
 /// Suspending a user is not bookkeeping: every bundle the user was served
-/// in changes, exactly as if the user were gone, so it bumps the
-/// generation. The user's credentials stay referenced, so resuming renders
-/// the original bundles and exports again.
+/// in changes, so it bumps the generation. The node keeps the user in the
+/// files its engines read at start (design §13.6), so those are unchanged,
+/// and the user's credentials stay referenced; resuming renders the
+/// original bundles and exports again.
 #[test]
 fn suspending_a_user_changes_the_bundles_and_resuming_restores_them() {
     let fixture = mooring_fixtures::two_nodes_three_users().unwrap();
@@ -444,18 +485,38 @@ fn suspending_a_user_changes_the_bundles_and_resuming_restores_them() {
     });
     let during = rendered(&fixture, &suspended);
     assert_eq!(during.bundles.len(), before.bundles.len());
+    let catalog = engines();
     for (node, digest) in &before.bundles {
         assert_ne!(
             &during.bundles[node], digest,
             "{node} still serves the user"
         );
+        let file = |deployment: &Deployment, file: ManagedFile| {
+            bundle(
+                deployment,
+                node,
+                &fixture.secrets,
+                &catalog,
+                AbuseGuardAgreement::SHIPPED,
+            )
+            .unwrap()
+            .file(file)
+            .expose_bytes()
+            .to_vec()
+        };
+        assert_eq!(
+            file(&suspended, ManagedFile::Hy2Config),
+            file(&fixture.deployment, ManagedFile::Hy2Config),
+            "{node} keeps the user"
+        );
+        assert_ne!(
+            file(&suspended, ManagedFile::XrayConfig),
+            file(&fixture.deployment, ManagedFile::XrayConfig),
+            "{node} has the user's clients"
+        );
     }
     assert!(during.exports.keys().all(|(id, _)| *id != user));
     assert_eq!(during.exports.len(), before.exports.len() - 2);
-    let without = edit(&fixture.deployment, |parts| {
-        parts.users.remove(0);
-    });
-    assert_eq!(during.bundles, rendered(&fixture, &without).bundles);
     assert_eq!(
         suspended.required_secrets(),
         fixture.deployment.required_secrets()

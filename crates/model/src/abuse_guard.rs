@@ -15,9 +15,8 @@
 //! The render takes an [`AbuseGuardAgreement`] and gives only the users it
 //! covers their own source address, the one the guard sees. Which users it
 //! covers is therefore part of every bundle that serves them, so an
-//! acceptance that brings a served user under the guard is a configuration
-//! change, never bookkeeping (`ModelError::AgreementStartsGuard`); one by a
-//! user served nowhere changes no bundle
+//! acceptance that prepares a guarded route on any node changes the configuration.
+//! An identity with no credentials on any node changes no bundle
 //! ([`AbuseGuardAgreement::acceptance_changes_bundles`]). `mooringctl`
 //! passes [`AbuseGuardAgreement::SHIPPED`], which is open because
 //! [`ABUSE_GUARD_SINCE`] names a revision this build ships.
@@ -78,15 +77,14 @@ impl AbuseGuardAgreement {
     }
 
     /// Whether recording `user`'s acceptance of `revision` changes a
-    /// bundle: it brings under the guard a user whom some node serves, and
-    /// the render then gives them their own source address. A user served
-    /// nowhere, suspended (one added before their first payment included),
-    /// is in no bundle, so their acceptance changes none, and the change
-    /// that serves them again covers them. No acceptance takes a user out
-    /// from under the guard, since a recorded revision never goes back.
+    /// bundle: the first covered acceptance installs the per-user route for
+    /// an active or suspended identity held by an engine. A suspended identity
+    /// still has no Xray client and the watch measures only active identities.
     #[must_use]
     pub fn acceptance_changes_bundles(self, user: &User, revision: AgreementVersion) -> bool {
-        user.is_served_anywhere() && !self.covers(user) && self.covers_revision(revision)
+        user.per_node.keys().any(|node| user.is_kept_on(node))
+            && !self.covers(user)
+            && self.covers_revision(revision)
     }
 }
 
@@ -154,11 +152,11 @@ mod tests {
     }
 
     /// An acceptance changes a bundle only when it brings under the guard
-    /// a user some node serves: not for a user served nowhere, suspended or
-    /// holding no node, not for one covered already, not for a revision
+    /// a user whose identity a node keeps, including a suspended user. No
+    /// change is needed for a user holding no node, one covered already, a revision
     /// that states nothing, and never with the gate closed.
     #[test]
-    fn only_a_served_users_acceptance_into_the_guard_changes_a_bundle() {
+    fn the_first_guarded_acceptance_changes_a_bundle_only_for_a_retained_identity() {
         let from_two = AbuseGuardAgreement::since(Some(revision(2)));
         let mut served = user(1, &[("lon1", 1)]);
         assert!(served.is_served_anywhere());
@@ -171,7 +169,7 @@ mod tests {
             .suspend(SuspendReason::Expired, UnixTime::from_secs(0))
             .unwrap();
         assert!(!suspended.is_served_anywhere());
-        assert!(!from_two.acceptance_changes_bundles(&suspended, revision(2)));
+        assert!(from_two.acceptance_changes_bundles(&suspended, revision(2)));
         let nowhere = user(2, &[]);
         assert!(!nowhere.is_served_anywhere());
         assert!(!from_two.acceptance_changes_bundles(&nowhere, revision(2)));

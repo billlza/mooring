@@ -68,7 +68,12 @@ fn split(
 /// `uncovered` users and then the probe through `exit` by its last rule,
 /// lists the `covered` users in `watch.json`, and keeps accounting every
 /// identity served.
-fn assert_coverage(bundle: &VpsBundle, covered: &[String], uncovered: &[String]) {
+fn assert_coverage(
+    bundle: &VpsBundle,
+    covered: &[String],
+    uncovered: &[String],
+    dormant: Option<&String>,
+) {
     let xray = xray(bundle);
     let rules = xray.routing.rules.clone();
     let outbounds: Vec<XrayOutbound> = xray.outbounds.into();
@@ -79,7 +84,10 @@ fn assert_coverage(bundle: &VpsBundle, covered: &[String], uncovered: &[String])
             _ => None,
         })
         .collect();
-    let expected_sources: Vec<_> = covered
+    let mut staged = covered.to_vec();
+    staged.extend(dormant.cloned());
+    staged.sort();
+    let expected_sources: Vec<_> = staged
         .iter()
         .map(|user| user_source(&OpaqueUserId::new(user).unwrap()))
         .collect();
@@ -89,7 +97,7 @@ fn assert_coverage(bundle: &VpsBundle, covered: &[String], uncovered: &[String])
         .filter(|rule| matches!(rule.outbound_tag, OutboundTag::UserExit(_)))
         .map(emails)
         .collect();
-    let expected_rules: Vec<Vec<String>> = covered
+    let expected_rules: Vec<Vec<String>> = staged
         .iter()
         .map(|user| both_inbounds(user).to_vec())
         .collect();
@@ -127,9 +135,9 @@ fn a_closed_gate_covers_no_user_and_an_open_one_every_user_served() {
             let (none, all) = split(&fixture, id, GUARD_CLOSED);
             assert!(none.is_empty());
             assert!(!all.is_empty(), "every fixture node serves a user");
-            assert_coverage(&closed, &[], &all);
+            assert_coverage(&closed, &[], &all, None);
             assert_eq!(split(&fixture, id, GUARD_OPEN), (all.clone(), Vec::new()));
-            assert_coverage(&open, &all, &[]);
+            assert_coverage(&open, &all, &[], None);
             for file in [
                 ManagedFile::Hy2Config,
                 ManagedFile::WgConf,
@@ -192,6 +200,11 @@ fn only_users_who_accepted_a_stating_revision_are_covered() {
             uncovered.iter().all(|user| version(user) < Some(2)),
             "{uncovered:?}"
         );
-        assert_coverage(&vps_under(&fixture, &id, from_two), &covered, &uncovered);
+        assert_coverage(
+            &vps_under(&fixture, &id, from_two),
+            &covered,
+            &uncovered,
+            Some(&suspended),
+        );
     }
 }

@@ -11,7 +11,10 @@
 //!   connections out of `wgexit` to non-tunnel addresses (through the exit
 //!   flow cap) or to the REALITY target's ports, and `mooring-hy2` only the
 //!   loopback handoff. Every other engine-originated connection is
-//!   counted and rejected.
+//!   counted and rejected. Xray's API takes only the agent (`root`), which
+//!   adds users to the running engine through it (design §13.6), and the
+//!   watch, which reads the counters (§11.5): every other connection to it
+//!   is rejected.
 //! - `exit_flow` refuses every packet of a user the abuse guard cut
 //!   (`@abuse_cut`, design §11.8), counts the exit flows to `$VPS4`'s
 //!   reflector, which only the Mac's in-chain probes open (the accounting
@@ -36,7 +39,7 @@ use mooring_agent_proto::{
     AbuseSet, CONCURRENT_FLOWS, DATAGRAM_BURST, DATAGRAMS_PER_SEC, DESTINATION_BUCKETS,
     DESTINATION_HASH_SEED, EngineUser, LOGIN_PORTS, NEW_FLOW_BURST, NEW_FLOWS_PER_SEC,
     NFT_GATE_SET, NFT_TABLE, NftCounter, PORT_BUCKET_MASK, SUBMISSION_PORTS, USER_SOURCE_NET,
-    WG_INTERFACE,
+    WATCH_ACCOUNT, WG_INTERFACE,
 };
 use mooring_model::exit::FlowCap;
 use mooring_model::ipv4::PublicIpv4;
@@ -48,6 +51,11 @@ use mooring_model::ports::SYSTEM_PORTS;
 
 /// Connections one source may hold to the TCP/80 camouflage forward.
 pub(crate) const CAMO_TCP_PER_SOURCE: u32 = 64;
+
+/// The accounts that may connect to Xray's API: the agent, which runs as
+/// root and adds users through `HandlerService`, and the watch, which
+/// reads `StatsService`.
+pub(crate) const API_CLIENTS: [&str; 2] = ["root", WATCH_ACCOUNT];
 
 /// One Hysteria2 listener and the hop range redirected to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,6 +400,19 @@ fn write_output(input: &NftInput, sink: &mut dyn TextSink) {
         sink.put(NftCounter::Hy2Guard.name());
         sink.put(" reject");
     });
+    let api = |sink: &mut dyn TextSink| {
+        sink.put("ip daddr 127.0.0.1 tcp dport ");
+        sink.show(&SYSTEM_PORTS.xray_stats);
+    };
+    for account in API_CLIENTS {
+        owned(sink, account, &|sink| {
+            api(sink);
+            sink.put(" accept");
+        });
+    }
+    sink.put("\t\tct direction original ");
+    api(sink);
+    sink.put(" reject\n");
     sink.put("\t}\n\n");
 }
 
@@ -400,8 +421,14 @@ const TUNNEL: Ipv4Net = WG_SUPERNET;
 
 /// One owner-guard rule: `meta skuid "<user>" ct direction original <body>`.
 fn guard(sink: &mut dyn TextSink, user: EngineUser, body: &dyn Fn(&mut dyn TextSink)) {
+    owned(sink, user.name(), body);
+}
+
+/// A rule for the connections `account` originates:
+/// `meta skuid "<account>" ct direction original <body>`.
+fn owned(sink: &mut dyn TextSink, account: &str, body: &dyn Fn(&mut dyn TextSink)) {
     sink.put("\t\tmeta skuid \"");
-    sink.put(user.name());
+    sink.put(account);
     sink.put("\" ct direction original ");
     body(sink);
     sink.put("\n");

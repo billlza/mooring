@@ -7,24 +7,31 @@
 //! node that cannot be reached, and the log that names no user. The
 //! hourly firings outside the window are `apply_hourly`'s.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, OpenOptions, Permissions};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use mooring_agent_proto::{Generation, RequestKind, Response};
-use mooring_model::node::NodeLifecycle;
+use mooring_agent_proto::{Generation, LineRequest, RequestKind, Response, Restarts};
+use mooring_model::node::{AppliedConfig, NodeLifecycle};
 use mooring_model::removal::ForgottenUser;
+use mooring_model::secret::{SecretEntry, SecretRef, SecretSnapshot};
 use mooring_model::user::SuspendReason;
 use mooring_model::{
-    CalendarDate, ConfigGeneration, Deployment, DeploymentParts, NodeId, UnixTime, User, UserId,
-    UserStatus,
+    CalendarDate, ConfigGeneration, Deployment, DeploymentParts, NodeId, SPARE_USERS, UnixTime,
+    User, UserId, UserStatus,
 };
+use mooring_store::SecretStore;
 use serde_json::Value;
 
-use super::apply::{bundle_and_header, stand_in_engines};
+use super::apply::{
+    bundle_and_header, bundle_and_header_of, confirmed_as_rendered, script_hello_and_blobs,
+    script_hello_and_blobs_at, script_transaction, stand_in_engines,
+};
 use super::deployed::deployed_with;
-use super::support::{Answered, Expected, ExpectedRemote, Harness, NOW};
+use super::support::{Answered, Expected, ExpectedRemote, Harness, NOW, Outcome, Refusals, Sent};
 use super::user::{fixture, state_bytes, store};
 use crate::apply::APPLY_LOCK_FILE;
+use crate::apply::report::{Drift, DriftFailure, Regenerated, Spares, SparesFailure};
 use crate::daemon::RunPaths;
 use crate::daemon::deployed::ENGINES_DIRECTORY;
 use crate::error::EXIT_LOCAL;
@@ -77,12 +84,63 @@ fn revoke(parts: &mut DeploymentParts, text: &str, since: UnixTime) {
 
 /// A harness for the job: the deployed daemon's (the M7 pinned, the
 /// egress resolving to lo0, the fixture's secrets) with stand-in engines
-/// in the support directory, where the job takes them from.
+/// in the support directory, where the job takes them from, and the spare
+/// users ready ([`with_ready_spares`]), so that the step that tops them up
+/// has nothing to do.
 pub(super) fn job(deployment: Deployment) -> Harness {
+    job_as_is(with_ready_spares(deployment))
+}
+
+/// [`job`] with `deployment` as it is, spare users and all.
+pub(super) fn job_as_is(deployment: Deployment) -> Harness {
     let mut harness = deployed_with(deployment);
+    for secret_ref in spare_secrets().refs() {
+        let material = spare_secrets().material(&secret_ref).unwrap();
+        harness
+            .secrets
+            .put(SecretEntry::new(secret_ref, material).unwrap())
+            .unwrap();
+    }
     let engines = harness.support_dir().join(ENGINES_DIRECTORY);
     stand_in_engines(&mut harness, &engines);
     harness
+}
+
+/// The fixture's secrets with those of its spare users
+/// (`Fixture::with_spares`).
+pub(crate) fn spare_secrets() -> SecretSnapshot {
+    mooring_fixtures::two_nodes_three_users()
+        .unwrap()
+        .with_spares(u8::try_from(SPARE_USERS).unwrap())
+        .unwrap()
+        .secrets
+}
+
+/// `deployment` with the fixture's [`SPARE_USERS`] spare users, each
+/// holding credentials on the active nodes of `deployment`.
+pub(super) fn with_ready_spares(deployment: Deployment) -> Deployment {
+    let spares = mooring_fixtures::two_nodes_three_users()
+        .unwrap()
+        .with_spares(u8::try_from(SPARE_USERS).unwrap())
+        .unwrap()
+        .deployment
+        .spares()
+        .clone();
+    let mut parts = deployment.into_parts();
+    let active: Vec<NodeId> = parts
+        .nodes
+        .iter()
+        .filter(|node| node.lifecycle.is_active())
+        .map(|node| node.id.clone())
+        .collect();
+    parts.spares = spares
+        .into_values()
+        .map(|mut spare| {
+            spare.per_node.retain(|node, _| active.contains(node));
+            spare
+        })
+        .collect();
+    Deployment::try_from(parts).unwrap()
 }
 
 pub(super) fn deployment(harness: &Harness) -> Deployment {
@@ -150,7 +208,7 @@ fn a_firing_outside_the_window_does_nothing() {
         let outcome = harness.run(&["apply", "--pending", "--json"]);
         assert_eq!(
             outcome.stdout,
-            format!("{{\"version\":2,\"at\":{now},\"ran\":false}}\n")
+            format!("{{\"version\":4,\"at\":{now},\"ran\":false}}\n")
         );
     }
     assert_eq!(state_bytes(&harness), before);
@@ -215,9 +273,11 @@ fn suspensions_go_while_no_node_can_be_reached() {
         outcome.stdout,
         format!(
             "suspended {FIRST}: expired\n\
+             spare users: 3 ready\n\
+             no node that confirmed the configuration generation is on another build's bundle\n\
              ams1: apply failed: the node could not be reached or refused: ssh ended without a reply (exit status 255): / ssh: connect to the node: Operation timed out\n\
              lon1: apply failed: the node could not be reached or refused: ssh ended without a reply (exit status 255): / ssh: connect to the node: Operation timed out\n\
-             apply at 2026-10-13 19:20:00 UTC: 1 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 of 2 node(s) behind applied; 2 failure(s)\n"
+             apply at 2026-10-13 19:20:00 UTC: 1 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 spare user(s) drawn, 0 of 2 node(s) behind applied; 2 failure(s)\n"
         )
     );
     assert_eq!(
@@ -272,7 +332,9 @@ fn the_cap_holds_a_resume_back() {
         format!(
             "held back by the cap on active users: {THIRD}, suspended for quota in the billing cycle from 2026-09-01 since 2026-09-03 19:20:00 UTC: its billing cycle has ended; still suspended\n\
              held back by the cap on active users: {SECOND}, suspended for quota in the billing cycle from 2026-09-01 since 2026-09-08 19:20:00 UTC: its billing cycle has ended; still suspended\n\
-             apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 2 held back, 0 kept suspended, 0 removed, 0 of 0 node(s) behind applied; 0 failure(s)\n"
+             spare users: 3 ready\n\
+             no node that confirmed the configuration generation is on another build's bundle\n\
+             apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 2 held back, 0 kept suspended, 0 removed, 0 spare user(s) drawn, 0 of 0 node(s) behind applied; 0 failure(s)\n"
         )
     );
     assert_eq!(state_bytes(&harness), before);
@@ -330,6 +392,11 @@ fn a_clock_that_stepped_back_carries_out_nothing_but_node_applies() {
     assert_eq!(
         lines.next().unwrap(),
         "removals skipped: the clock stepped back"
+    );
+    assert_eq!(lines.next().unwrap(), "spare users: 3 ready");
+    assert_eq!(
+        lines.next().unwrap(),
+        "no node that confirmed the configuration generation is on another build's bundle"
     );
     assert!(lines.next().unwrap().starts_with("ams1: apply failed: "));
     assert!(lines.next().unwrap().starts_with("lon1: apply failed: "));
@@ -399,7 +466,9 @@ fn a_user_is_removed_13_months_after_the_revocation_to_the_second() {
         outcome.stdout,
         format!(
             "removed {SECOND}: revoked 13 months ago\n\
-             apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 1 removed, 0 of 0 node(s) behind applied; 0 failure(s)\n"
+             spare users: 3 ready\n\
+             no node that confirmed the configuration generation is on another build's bundle\n\
+             apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 1 removed, 0 spare user(s) drawn, 0 of 0 node(s) behind applied; 0 failure(s)\n"
         )
     );
     let log = log(&harness);
@@ -584,7 +653,7 @@ fn the_json_outcome_names_each_part() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 2,
+            "version": 4,
             "at": NOW,
             "ran": true,
             "form": "full",
@@ -601,6 +670,8 @@ fn the_json_outcome_names_each_part() {
                 "usage_behind": "ams1 may have counted traffic, but no usage ledger is given for it"
             }},
             "removals": {"done": {"removed": [], "kept_ids_dropped": false, "failed": []}},
+            "spares": {"done": {"drawn": 0, "credentials": 0, "ready": 3}},
+            "drift": "none_found",
             "nodes": [],
             "revocations": {"done": {"committed": [], "failed": [], "pending": []}}
         })
@@ -608,10 +679,9 @@ fn the_json_outcome_names_each_part() {
     assert_eq!(outcome.stdout.lines().count(), 1);
 }
 
-/// A node behind is applied by the job, as `node apply` applies it; the
-/// node up to date is not asked.
-#[test]
-fn a_node_behind_is_applied() {
+/// The job's harness with ams1 up to date and lon1 a generation behind,
+/// which answers its `Apply` with `Unchanged`.
+fn lon1_behind() -> Harness {
     let deployment = fixture(|parts| {
         parts.config_generation = ConfigGeneration::new(2).unwrap();
         for node in &mut parts.nodes {
@@ -622,10 +692,11 @@ fn a_node_behind_is_applied() {
             }
         }
     });
-    let mut harness = job(deployment.clone());
+    let deployment = confirmed_as_rendered(with_ready_spares(deployment), &spare_secrets());
+    let harness = job_as_is(deployment);
     let engines = harness.support_dir().join(ENGINES_DIRECTORY);
-    let (_, header) = bundle_and_header(&harness, &engines, &deployment);
-    super::apply::script_hello_and_blobs(&harness, header.blobs());
+    let (_, header) = bundle_and_header(&harness, &engines, &self::deployment(&harness));
+    script_hello_and_blobs(&harness, header.blobs());
     harness.nodes.expect(
         Expected::Request {
             identity: "ops_ed25519",
@@ -636,6 +707,42 @@ fn a_node_behind_is_applied() {
             generation: Generation::new(2),
         })),
     );
+    harness
+}
+
+/// The job's node applies may restart inside its window only: `apply
+/// --now` outside it refuses restarts, as `node apply` does unless told.
+#[test]
+fn the_job_allows_restarts_inside_its_window_only() {
+    for (now, allowed) in [
+        (NOW, Restarts::Allowed),
+        (NOW - 7 * 3600, Restarts::Refused),
+        (NOW - 5 * 60 - 1, Restarts::Refused),
+        (NOW - 5 * 60, Restarts::Allowed),
+        (NOW + 25 * 60 - 1, Restarts::Allowed),
+        (NOW + 25 * 60, Restarts::Refused),
+    ] {
+        let mut harness = lon1_behind();
+        harness.now.set(now);
+        let outcome = harness.run(&["apply", "--now"]);
+        assert_eq!(outcome.code, 0, "{now}: {}", outcome.stderr);
+        let seen = harness.nodes.seen.borrow();
+        let sent: Vec<Restarts> = seen
+            .iter()
+            .filter_map(|(_, sent)| match sent {
+                Sent::Request(LineRequest::Apply { restarts, .. }) => Some(*restarts),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [allowed], "{now}");
+    }
+}
+
+/// A node behind is applied by the job, as `node apply` applies it; the
+/// node up to date is not asked.
+#[test]
+fn a_node_behind_is_applied() {
+    let mut harness = lon1_behind();
     let outcome = harness.run(&["apply", "--now"]);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     assert!(harness.nodes.script.borrow().is_empty());
@@ -646,11 +753,12 @@ fn a_node_behind_is_applied() {
     assert_eq!(applied.config_generation.get(), 2);
     assert!(
         outcome.stdout.ends_with(
-            "lon1: applied\napply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 1 of 1 node(s) behind applied; 0 failure(s)\n"
+            "lon1: applied\napply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 spare user(s) drawn, 1 of 1 node(s) behind applied; 0 failure(s)\n"
         ),
         "{}",
         outcome.stdout
     );
+    assert!(outcome.stdout.starts_with("spare users: 3 ready\n"));
     assert!(log(&harness).contains("mooringctl apply: lon1: applied\n"));
 }
 
@@ -665,9 +773,9 @@ fn the_jobs_log_is_made_private_again() {
     let path = log_path(&harness);
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir).unwrap();
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
     fs::write(&path, "").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
     let outcome = harness.run(&["apply", "--now"]);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     assert_eq!(
@@ -757,7 +865,7 @@ fn a_node_failing_on_a_users_secret_is_reported_naming_no_user() {
     assert!(
         outcome
             .stdout
-            .starts_with(&format!("ams1: {failed}\nlon1: {failed}\n")),
+            .starts_with(&format!("spare users: 3 ready\nno node that confirmed the configuration generation is on another build's bundle\nams1: {failed}\nlon1: {failed}\n")),
         "{}",
         outcome.stdout
     );
@@ -812,7 +920,7 @@ fn launchds_run_fails_the_nodes_whose_secrets_the_keychain_does_not_answer() {
     let report = String::from_utf8(report).unwrap();
     assert!(
         report.ends_with(
-            "apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 of 2 node(s) behind applied; 2 failure(s)\n"
+            "apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 spare user(s) drawn, 0 of 2 node(s) behind applied; 2 failure(s)\n"
         ),
         "{report}"
     );
@@ -1087,6 +1195,662 @@ fn a_pack_lifts_nothing_while_the_usage_is_behind() {
     assert_eq!(status(&harness, FIRST), suspended);
     assert_eq!(
         outcome.stdout,
-        "apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 of 0 node(s) behind applied; 0 failure(s)\n"
+        "spare users: 3 ready\n\
+         no node that confirmed the configuration generation is on another build's bundle\n\
+         apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 spare user(s) drawn, 0 of 0 node(s) behind applied; 0 failure(s)\n"
     );
+}
+
+/// The ids of `deployment`'s spare users.
+fn spare_ids(deployment: &Deployment) -> Vec<UserId> {
+    deployment.spares().keys().cloned().collect()
+}
+
+/// In the window the job draws the spare users `user add` takes, each with
+/// credentials on every node planned, adopted or applied, in one
+/// configuration change whose secrets the keychain holds; the report
+/// counts them, and the log names none.
+#[test]
+fn the_job_draws_spare_users_in_the_window() {
+    let mut harness = job_as_is(unapplied(|_| {}));
+    let before = deployment(&harness);
+    assert!(before.spares().is_empty());
+    let keychain = harness.secrets.refs();
+    let outcome = harness.run(&["apply", "--now"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let after = deployment(&harness);
+    assert_eq!(
+        after.config_generation(),
+        before.config_generation().next().unwrap()
+    );
+    let spares = spare_ids(&after);
+    assert_eq!(spares.len(), SPARE_USERS);
+    for spare in after.spares().values() {
+        let held: Vec<&str> = spare.per_node.keys().map(NodeId::as_str).collect();
+        assert_eq!(held, ["ams1", "lon1"]);
+        assert!(!before.users().contains_key(&spare.id));
+    }
+    assert_eq!(
+        harness.secrets.refs(),
+        keychain.union(&after.required_secrets()).cloned().collect()
+    );
+    assert_eq!(
+        outcome.stdout,
+        "spare users: 3 drawn, 0 credential set(s) given on nodes that lacked them; 3 ready\n\
+         no node that confirmed the configuration generation is on another build's bundle\n\
+         apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 3 spare user(s) drawn, 0 of 0 node(s) behind applied; 0 failure(s)\n"
+    );
+    let log = log(&harness);
+    assert!(
+        log.contains("mooringctl apply: spare users: 3 drawn, 0 credential set(s) given"),
+        "{log}"
+    );
+    for spare in &spares {
+        assert!(!log.contains(spare.as_str()), "{log}");
+    }
+    // The next run has nothing to do, and changes nothing.
+    let ready = state_bytes(&harness);
+    let outcome = harness.run(&["apply", "--now"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(outcome.stdout.starts_with("spare users: 3 ready\n"));
+    assert_eq!(state_bytes(&harness), ready);
+}
+
+/// A spare without credentials on a node planned or adopted since it was
+/// drawn gets them there; one short of the count is drawn.
+#[test]
+fn the_job_gives_spare_users_credentials_on_new_nodes() {
+    let mut parts = with_ready_spares(unapplied(|_| {})).into_parts();
+    parts.spares.pop();
+    for spare in &mut parts.spares {
+        spare.per_node.remove(&node("ams1"));
+    }
+    // The keychain still holds what the spares left behind; the new
+    // credentials replace those items.
+    let mut harness = job_as_is(Deployment::try_from(parts).unwrap());
+    let outcome = harness.run(&["apply", "--now"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        outcome.stdout.starts_with(
+            "spare users: 1 drawn, 2 credential set(s) given on nodes that lacked them; 3 ready\n"
+        ),
+        "{}",
+        outcome.stdout
+    );
+    let after = deployment(&harness);
+    assert_eq!(after.spares().len(), SPARE_USERS);
+    for spare in after.spares().values() {
+        let held: Vec<&str> = spare.per_node.keys().map(NodeId::as_str).collect();
+        assert_eq!(held, ["ams1", "lon1"]);
+    }
+    let keychain = harness.secrets.refs();
+    assert!(after.required_secrets().is_subset(&keychain));
+}
+
+/// The operator's `apply --now` outside the window leaves the spare users
+/// as they are, so that no node restarts for them by day; that is no
+/// failure.
+#[test]
+fn a_run_outside_the_window_leaves_the_spare_users() {
+    let mut harness = job_as_is(unapplied(|_| {}));
+    harness.now.set(NOW + 3600);
+    let before = state_bytes(&harness);
+    let outcome = harness.run(&["apply", "--now"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "spare users left as they are: outside the apply window, where the restart they need is expected\n\
+         nodes on another build's bundle left as they are: outside the apply window, where the restart they need is expected\n\
+         apply at 2026-10-13 20:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, 0 spare user(s) drawn, 0 of 0 node(s) behind applied; 0 failure(s)\n"
+    );
+    assert_eq!(state_bytes(&harness), before);
+    let outcome = harness.run(&["apply", "--now", "--json"]);
+    let value: Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(value["spares"], "outside_window");
+}
+
+/// A top-up the keychain refuses changes nothing and is one failure of the
+/// run. The report says why, naming the spare it drew; the log says which
+/// part failed and names no spare, since a spare's id is a user's to come.
+#[test]
+fn a_top_up_the_keychain_refuses_is_a_failure_of_the_run() {
+    let mut harness = job_as_is(unapplied(|_| {}));
+    let before = state_bytes(&harness);
+    let keychain = harness.secrets.refs();
+    *harness.keychain.lock().unwrap() = Refusals {
+        put: Some(-25308),
+        ..Refusals::default()
+    };
+    let outcome = harness.run(&["apply", "--now"]);
+    assert_eq!(outcome.code, EXIT_LOCAL, "{}", outcome.stdout);
+    let (line, rest) = outcome.stdout.split_once('\n').unwrap();
+    let (drift, summary) = rest.split_once('\n').unwrap();
+    assert_eq!(
+        drift,
+        "no node that confirmed the configuration generation is on another build's bundle"
+    );
+    let first = refused_spare(line);
+    assert_eq!(
+        summary,
+        "apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, \
+         0 spare user(s) drawn, 0 of 0 node(s) behind applied; 1 failure(s)\n"
+    );
+    assert_eq!(state_bytes(&harness), before);
+    assert_eq!(harness.secrets.refs(), keychain);
+    let outcome = harness.run(&["apply", "--now", "--json"]);
+    assert_eq!(outcome.code, EXIT_LOCAL);
+    let value: Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(value["spares"]["failed"]["kind"], "change");
+    let error = value["spares"]["failed"]["error"].as_str().unwrap();
+    let second = refused_spare(&format!("spare users not topped up: {error}"));
+    assert_eq!(state_bytes(&harness), before);
+    let log = log(&harness);
+    assert_eq!(
+        log.matches(
+            "mooringctl apply: spare users not topped up: \
+             their credentials or the configuration change could not be written\n"
+        )
+        .count(),
+        2,
+        "{log}"
+    );
+    for drawn in [first, second] {
+        assert!(!log.contains(drawn.as_str()), "{drawn} in {log}");
+    }
+}
+
+/// A failed top-up's line in the report gives its error, which can name a
+/// spare; its line in the log, and its kind in `--json`, only which part
+/// failed.
+#[test]
+fn a_failed_top_up_is_logged_by_the_part_that_failed() {
+    let error = "writing secret user/fxuserzzz1/lon1/vless-uuid failed".to_owned();
+    for (kind, json, words) in [
+        (SparesFailure::State, "state", "the state cannot be read"),
+        (
+            SparesFailure::Credentials,
+            "credentials",
+            "their ids or credentials could not be made",
+        ),
+        (
+            SparesFailure::Change,
+            "change",
+            "their credentials or the configuration change could not be written",
+        ),
+    ] {
+        let spares = Spares::Failed {
+            kind,
+            error: error.clone(),
+        };
+        assert_eq!(spares.line(), format!("spare users not topped up: {error}"));
+        assert_eq!(
+            spares.log_line(),
+            format!("spare users not topped up: {words}")
+        );
+        assert_eq!(
+            serde_json::to_value(&spares).unwrap(),
+            serde_json::json!({"failed": {"kind": json, "error": error}})
+        );
+    }
+}
+
+/// The spare that the report's `line` says the keychain refused to hold.
+fn refused_spare(line: &str) -> UserId {
+    let id = line
+        .strip_prefix("spare users not topped up: the state was not changed: writing secret user/")
+        .and_then(|rest| {
+            rest.strip_suffix(
+                "/ams1/vless-uuid failed; the state is unchanged: keychain put failed with OSStatus -25308",
+            )
+        })
+        .unwrap_or_else(|| panic!("{line}"));
+    UserId::parse(id).unwrap()
+}
+
+/// The fixture with its spare users ready, at its first generation, which
+/// each applied node confirmed: those named in `rendered` with the bundle
+/// this build renders for them, every other with the fixture's, which
+/// another build rendered.
+fn at_generation(rendered: &[&str]) -> Deployment {
+    let deployment = with_ready_spares(fixture(|_| {}));
+    let confirmed = confirmed_as_rendered(deployment.clone(), &spare_secrets());
+    let mut parts = deployment.into_parts();
+    for entry in &mut parts.nodes {
+        if rendered.contains(&entry.id.as_str()) {
+            entry.lifecycle = confirmed.nodes()[&entry.id].lifecycle.clone();
+        }
+    }
+    Deployment::try_from(parts).unwrap()
+}
+
+/// What `text` confirmed in `deployment`.
+fn confirmed(deployment: &Deployment, text: &str) -> AppliedConfig {
+    *deployment.nodes()[&node(text)].lifecycle.applied().unwrap()
+}
+
+/// A node that confirmed the deployment's generation, but a bundle another
+/// build rendered, is given this build's in the window: the deployment
+/// takes a new generation with nothing else changed, and every applied
+/// node is applied, as `node apply` applies it. The node that confirmed
+/// this build's bundle is sent that same bundle, which its agent answers
+/// `Unchanged`, restarting nothing; the other runs a transaction. What
+/// each node then confirmed is the bundle the step renders, so the next
+/// night's run finds no node to apply and makes no generation.
+#[test]
+fn a_node_on_another_builds_bundle_is_applied_in_the_window() {
+    let before = at_generation(&["ams1"]);
+    let mut harness = job_as_is(before.clone());
+    let engines = harness.support_dir().join(ENGINES_DIRECTORY);
+    let mut next = before.clone().into_parts();
+    next.config_generation = ConfigGeneration::new(2).unwrap();
+    let next = Deployment::try_from(next).unwrap();
+    let ams1 = node("ams1");
+    let (ams1_bundle, ams1_header) = bundle_and_header_of(&harness, &engines, &next, &ams1);
+    // The digest leaves the generation out: at the new generation, ams1's
+    // bundle is the one it confirmed.
+    assert_eq!(ams1_bundle.digest(), confirmed(&before, "ams1").digest);
+    script_hello_and_blobs_at(
+        &harness,
+        next.node_addresses()[&ams1].ipv4(),
+        ams1_header.blobs(),
+    );
+    harness.nodes.expect(
+        Expected::Request {
+            identity: "ops_ed25519",
+            remote: ExpectedRemote::Forced,
+            kind: RequestKind::Apply,
+        },
+        Answered::Replied(Ok(Response::Unchanged {
+            generation: Generation::new(1),
+        })),
+    );
+    let (lon1_bundle, lon1_header) = bundle_and_header(&harness, &engines, &next);
+    assert_ne!(lon1_bundle.digest(), confirmed(&before, "lon1").digest);
+    script_hello_and_blobs(&harness, lon1_header.blobs());
+    script_transaction(&harness, Generation::new(2));
+    let outcome = harness.run(&["apply", "--now"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(harness.nodes.script.borrow().is_empty());
+    let seen = harness.nodes.seen.borrow();
+    let applies: Vec<&Sent> = seen
+        .iter()
+        .map(|(_, sent)| sent)
+        .filter(|sent| matches!(sent, Sent::Request(LineRequest::Apply { .. })))
+        .collect();
+    assert_eq!(
+        applies,
+        [
+            &Sent::Request(LineRequest::Apply {
+                bundle: Box::new(ams1_header),
+                restarts: Restarts::Allowed
+            }),
+            &Sent::Request(LineRequest::Apply {
+                bundle: Box::new(lon1_header),
+                restarts: Restarts::Allowed
+            }),
+        ]
+    );
+    drop(seen);
+    let mut expected = next.into_parts();
+    for entry in &mut expected.nodes {
+        if let NodeLifecycle::Applied { applied, .. } = &mut entry.lifecycle {
+            applied.config_generation = ConfigGeneration::new(2).unwrap();
+            if entry.id.as_str() == "lon1" {
+                applied.digest = lon1_bundle.digest();
+            }
+        }
+    }
+    assert_eq!(
+        deployment(&harness),
+        Deployment::try_from(expected).unwrap()
+    );
+    let drift = "on another build's bundle: lon1; generation 2 made, so that the node applies below carry this build's";
+    assert!(
+        outcome
+            .stdout
+            .starts_with(&format!("spare users: 3 ready\n{drift}\n")),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.ends_with(
+            "ams1: applied\nlon1: applied\napply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, \
+             0 kept suspended, 0 removed, 0 spare user(s) drawn, 2 of 2 node(s) behind applied; 0 failure(s)\n"
+        ),
+        "{}",
+        outcome.stdout
+    );
+    assert!(log(&harness).contains(&format!("mooringctl apply: {drift}\n")));
+
+    let after = state_bytes(&harness);
+    let asked = harness.nodes.seen.borrow().len();
+    let outcome = harness.run(&["apply", "--now"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "spare users: 3 ready\n\
+         no node that confirmed the configuration generation is on another build's bundle\n\
+         apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, \
+         0 spare user(s) drawn, 0 of 0 node(s) behind applied; 0 failure(s)\n"
+    );
+    assert_eq!(
+        state_bytes(&harness),
+        after,
+        "the next night changes nothing"
+    );
+    assert_eq!(harness.nodes.seen.borrow().len(), asked, "and asks no node");
+}
+
+/// A run outside the window, the operator's `apply --now` by day, leaves a
+/// node on another build's bundle: no new generation, no node asked.
+#[test]
+fn a_run_outside_the_window_leaves_a_node_on_another_builds_bundle() {
+    let mut harness = job_as_is(at_generation(&["ams1"]));
+    harness.now.set(NOW + 3600);
+    let before = state_bytes(&harness);
+    let outcome = harness.run(&["apply", "--now"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "spare users left as they are: outside the apply window, where the restart they need is expected\n\
+         nodes on another build's bundle left as they are: outside the apply window, where the restart they need is expected\n\
+         apply at 2026-10-13 20:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, \
+         0 spare user(s) drawn, 0 of 0 node(s) behind applied; 0 failure(s)\n"
+    );
+    let outcome = harness.run(&["apply", "--now", "--json"]);
+    let value: Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(value["drift"], "outside_window");
+    assert_eq!(state_bytes(&harness), before);
+    assert!(harness.nodes.seen.borrow().is_empty());
+}
+
+/// Nodes that confirmed the bundle this build renders for them are left
+/// alone in the window: no new generation, no node asked.
+#[test]
+fn nodes_on_this_builds_bundle_are_not_applied() {
+    let mut harness = job_as_is(at_generation(&["ams1", "lon1"]));
+    let before = state_bytes(&harness);
+    let outcome = harness.run(&["apply", "--now"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "spare users: 3 ready\n\
+         no node that confirmed the configuration generation is on another build's bundle\n\
+         apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, \
+         0 spare user(s) drawn, 0 of 0 node(s) behind applied; 0 failure(s)\n"
+    );
+    let outcome = harness.run(&["apply", "--now", "--json"]);
+    let value: Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(value["drift"], "none_found");
+    assert_eq!(state_bytes(&harness), before);
+    assert!(harness.nodes.seen.borrow().is_empty());
+}
+
+/// `apply --now`, then `apply --now --json`, on `harness`.
+fn twice(harness: &mut Harness) -> [Outcome; 2] {
+    [
+        harness.run(&["apply", "--now"]),
+        harness.run(&["apply", "--now", "--json"]),
+    ]
+}
+
+/// Asserts that in `runs`, [`twice`] on `harness` from the state `before`,
+/// only the drift step failed, as `kind` with the report's `error`: the
+/// run fails, the state is as it was, no node was asked, and each run's
+/// line in the log gives `words` and names no user.
+fn assert_drift_failed(
+    harness: &Harness,
+    runs: &[Outcome; 2],
+    before: &[u8],
+    (kind, error, words): (&str, &str, &str),
+) {
+    let [text, json] = runs;
+    assert_eq!(text.code, EXIT_LOCAL, "{}", text.stderr);
+    assert_eq!(
+        text.stdout,
+        format!(
+            "spare users: 3 ready\n\
+             nodes on another build's bundle not handled: {error}\n\
+             apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, \
+             0 removed, 0 spare user(s) drawn, 0 of 0 node(s) behind applied; 1 failure(s)\n"
+        )
+    );
+    assert_eq!(json.code, EXIT_LOCAL, "{}", json.stderr);
+    let value: Value = serde_json::from_str(&json.stdout).unwrap();
+    assert_eq!(
+        value["drift"],
+        serde_json::json!({"failed": {"kind": kind, "error": error}})
+    );
+    assert_eq!(state_bytes(harness), before);
+    assert!(harness.nodes.seen.borrow().is_empty());
+    let log = log(harness);
+    assert_eq!(
+        log.matches(&format!(
+            "mooringctl apply: nodes on another build's bundle not handled: {words}\n"
+        ))
+        .count(),
+        2,
+        "{log}"
+    );
+    assert!(!log.contains("fxuser"), "{log}");
+}
+
+/// Secrets the keychain will not give fail the drift step, which changes
+/// nothing, and the run. They are read only when a node is at the
+/// configuration generation: with none at it, the keychain is not asked,
+/// and the step finds no node.
+#[test]
+fn secrets_the_keychain_refuses_fail_the_drift_step() {
+    let refused = Refusals {
+        get: Some(-25308),
+        ..Refusals::default()
+    };
+    let mut harness = job_as_is(at_generation(&["ams1"]));
+    let before = state_bytes(&harness);
+    *harness.keychain.lock().unwrap() = refused;
+    let runs = twice(&mut harness);
+    assert_drift_failed(
+        &harness,
+        &runs,
+        &before,
+        (
+            "secrets",
+            "keychain get failed with OSStatus -25308",
+            "the deployment's secrets cannot be read from the keychain",
+        ),
+    );
+
+    let mut harness = job(unapplied(|_| {}));
+    *harness.keychain.lock().unwrap() = refused;
+    let outcome = harness.run(&["apply", "--now"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "spare users: 3 ready\n\
+         no node that confirmed the configuration generation is on another build's bundle\n\
+         apply at 2026-10-13 19:20:00 UTC: 0 suspended, 0 resumed, 0 held back, 0 kept suspended, 0 removed, \
+         0 spare user(s) drawn, 0 of 0 node(s) behind applied; 0 failure(s)\n"
+    );
+}
+
+/// An engine this build pins that it cannot read fails the drift step the
+/// same way.
+#[test]
+fn engines_this_build_cannot_read_fail_the_drift_step() {
+    let mut harness = job_as_is(at_generation(&["ams1"]));
+    let before = state_bytes(&harness);
+    harness.engine_pins = Vec::new();
+    let error = format!(
+        "no pinned engine file at {}",
+        harness
+            .support_dir()
+            .join("engines/linux-amd64/xray")
+            .display()
+    );
+    let runs = twice(&mut harness);
+    assert_drift_failed(
+        &harness,
+        &runs,
+        &before,
+        (
+            "engines",
+            &error,
+            "the engines this build pins cannot be read",
+        ),
+    );
+}
+
+/// A bundle that cannot be rendered fails the drift step: two users
+/// holding one credential on lon1, which rendering refuses. The report
+/// names the node and both users; the log only which part failed.
+#[test]
+fn a_bundle_that_cannot_be_rendered_fails_the_drift_step() {
+    let mut harness = job_as_is(at_generation(&["ams1"]));
+    let before = state_bytes(&harness);
+    let lon1 = node("lon1");
+    let shared = harness
+        .secrets
+        .get(&SecretRef::UserVlessUuid(id(FIRST), lon1.clone()))
+        .unwrap();
+    harness
+        .secrets
+        .put(SecretEntry::new(SecretRef::UserVlessUuid(id(SECOND), lon1), shared).unwrap())
+        .unwrap();
+    let runs = twice(&mut harness);
+    assert_drift_failed(
+        &harness,
+        &runs,
+        &before,
+        (
+            "render",
+            "lon1: user fxuseraaab and user fxuseraaac share a credential on node lon1 (VlessUuid)",
+            "a node's bundle could not be rendered",
+        ),
+    );
+}
+
+/// A new generation the store cannot write fails the drift step, which
+/// leaves the state as it was: the support directory, which holds the
+/// state, made read-only once the run directory is in it.
+#[test]
+fn a_generation_the_store_cannot_write_fails_the_drift_step() {
+    let mut harness = job_as_is(at_generation(&["ams1"]));
+    let before = state_bytes(&harness);
+    let support = harness.support_dir();
+    fs::create_dir_all(RunPaths::under(&support).dir).unwrap();
+    fs::set_permissions(&support, Permissions::from_mode(0o500)).unwrap();
+    let runs = twice(&mut harness);
+    fs::set_permissions(&support, Permissions::from_mode(0o700)).unwrap();
+    let error = format!(
+        "the state was not changed: failed to create a temporary file at {}: \
+         Permission denied (os error 13)",
+        support.join("state.json.tmp").display()
+    );
+    assert_drift_failed(
+        &harness,
+        &runs,
+        &before,
+        (
+            "change",
+            &error,
+            "the configuration change could not be written",
+        ),
+    );
+}
+
+/// Spare users drawn in the run make its one new generation: the drift
+/// step, which follows, finds no node at it, and every node, behind it,
+/// is applied with this build's bundle. In the other order a node on
+/// another build's bundle would make a generation of its own, and the
+/// spares a second.
+#[test]
+fn spares_drawn_in_the_run_make_its_one_new_generation() {
+    let mut parts = at_generation(&["ams1"]).into_parts();
+    parts.spares.pop().unwrap();
+    let mut harness = job_as_is(Deployment::try_from(parts).unwrap());
+    for _ in 0..2 {
+        unreachable(&harness);
+    }
+    let outcome = harness.run(&["apply", "--now"]);
+    assert_eq!(outcome.code, EXIT_LOCAL, "{}", outcome.stdout);
+    assert_eq!(
+        deployment(&harness).config_generation(),
+        ConfigGeneration::new(2).unwrap()
+    );
+    assert!(
+        outcome.stdout.starts_with(
+            "spare users: 1 drawn, 0 credential set(s) given on nodes that lacked them; 3 ready\n\
+             no node that confirmed the configuration generation is on another build's bundle\n"
+        ),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome
+            .stdout
+            .ends_with("1 spare user(s) drawn, 0 of 2 node(s) behind applied; 2 failure(s)\n"),
+        "{}",
+        outcome.stdout
+    );
+}
+
+/// The drift step's lines: in the report a failure gives its error, which
+/// can name a user; in the log, and in `--json` as its kind, only which
+/// part failed. The nodes found are named in both, and the new generation
+/// given.
+#[test]
+fn the_drift_step_is_logged_by_the_part_that_failed() {
+    let regenerated = Drift::Regenerated(Regenerated {
+        nodes: vec![node("ams1"), node("lon1")],
+        generation: ConfigGeneration::new(7).unwrap(),
+    });
+    let line = "on another build's bundle: ams1, lon1; generation 7 made, \
+                so that the node applies below carry this build's";
+    assert_eq!(regenerated.line(), line);
+    assert_eq!(regenerated.log_line(), line);
+    assert_eq!(
+        serde_json::to_value(&regenerated).unwrap(),
+        serde_json::json!({"regenerated": {"nodes": ["ams1", "lon1"], "generation": 7}})
+    );
+    let error = "lon1: fxuseraaab and fxuseraaac share a credential".to_owned();
+    for (kind, json, words) in [
+        (DriftFailure::State, "state", "the state cannot be read"),
+        (
+            DriftFailure::Secrets,
+            "secrets",
+            "the deployment's secrets cannot be read from the keychain",
+        ),
+        (
+            DriftFailure::Engines,
+            "engines",
+            "the engines this build pins cannot be read",
+        ),
+        (
+            DriftFailure::Render,
+            "render",
+            "a node's bundle could not be rendered",
+        ),
+        (
+            DriftFailure::Change,
+            "change",
+            "the configuration change could not be written",
+        ),
+    ] {
+        let drift = Drift::Failed {
+            kind,
+            error: error.clone(),
+        };
+        assert_eq!(
+            drift.line(),
+            format!("nodes on another build's bundle not handled: {error}")
+        );
+        assert_eq!(
+            drift.log_line(),
+            format!("nodes on another build's bundle not handled: {words}")
+        );
+        assert_eq!(
+            serde_json::to_value(&drift).unwrap(),
+            serde_json::json!({"failed": {"kind": json, "error": error}})
+        );
+    }
 }

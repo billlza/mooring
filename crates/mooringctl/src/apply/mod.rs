@@ -40,10 +40,24 @@
 //!    (`ForgottenExpired`); skipped when the clock stepped back. The daemon
 //!    deletes what it keeps of a removed user (its usage history and its
 //!    payment orders) on its next tick.
-//! 3. **Node applies** ([`nodes::apply_behind`]): every applied node whose
+//! 3. **Spare users** ([`spares::step`], design §13.6): inside the window
+//!    only, the spares `user add` takes are topped up, each with
+//!    credentials on every node, in one configuration change, so that the
+//!    node applies that follow carry them while a restart is expected.
+//! 4. **Render drift** ([`drift::step`], design §13.6): inside the window
+//!    only, when a node that confirmed the deployment's generation is on
+//!    another build's bundle (the bundle it confirmed is not the one this
+//!    build renders for it now), the deployment is given a new generation,
+//!    changing nothing else, so that the node applies carry this build's
+//!    bundle to it in the night.
+//! 5. **Node applies** ([`nodes::apply_behind`]): every applied node whose
 //!    confirmed generation is older than the deployment's, by id, through
 //!    the exit's egress as the daemon resolves it, with the engines in the
 //!    support directory; one that fails is reported, and the next one runs.
+//!    They may restart what serves users inside the window only (design
+//!    §13.6): `apply --now` outside it applies only what the running
+//!    engines take as they run, and a node whose change needs a restart is
+//!    refused, changing nothing, and reported.
 //!    Each reads every secret the deployment requires. `--pending` reads
 //!    them as the daemon does (`daemon::secrets`): a read the keychain has
 //!    not answered within 3 s, as after a new build while macOS asks at
@@ -64,12 +78,15 @@
 //! (§15.7). `--pending` points standard error at the log, as the daemon
 //! does, since launchd keeps no output of an agent. The run fails (exit 1)
 //! when any part of it failed; a user the cap holds back, a lapsed
-//! suspension kept, and quotas left unchecked are reported, and are no
+//! suspension kept, quotas left unchecked, and spares and nodes on another
+//! build's bundle left outside the window are reported, and are no
 //! failure.
 
+mod drift;
 mod nodes;
 pub(crate) mod policy;
 pub(crate) mod report;
+mod spares;
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
@@ -77,6 +94,7 @@ use std::os::fd::BorrowedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use mooring_agent_proto::Restarts;
 use mooring_daemon_core::apply::in_window;
 use mooring_macsys::MacsysError;
 use mooring_store::Store;
@@ -177,29 +195,41 @@ pub(crate) fn apply(
         Plan::Full => {
             let removals = policy::remove(&store, now, skip_records);
             say_as(&mut log, (env.clock)()?, "apply", &removals.log_line())?;
+            let spares = spares::step(&store, env.secrets, now);
+            say_as(&mut log, (env.clock)()?, "apply", &spares.log_line())?;
+            let drift = drift::step(env, &store, &support, now);
+            say_as(&mut log, (env.clock)()?, "apply", &drift.log_line())?;
             if !json {
                 report::write_lines(out, &policy.lines(), &removals.lines())?;
+                report::write_lines(out, &[spares.line(), drift.line()], &[])?;
             }
+            let restarts = if in_window(now) {
+                Restarts::Allowed
+            } else {
+                Restarts::Refused
+            };
             let applies =
-                apply_and_record(env, out, json, &store, &support, &mut log, skip_records)?;
-            Form::Full { removals, applies }
+                apply_and_record(env, out, json, &store, &mut log, restarts, skip_records)?;
+            Form::Full {
+                removals,
+                spares,
+                drift,
+                applies,
+            }
         }
         Plan::ExpiryResumes => {
             if !json {
                 report::write_lines(out, &policy.lines(), &[])?;
             }
-            // A node's engines restart during the day only for a user just
-            // resumed: a node left behind otherwise waits for the night, and
-            // so does the record of a revocation no apply of this firing
-            // settled.
+            // Hourly openings can only apply live changes. Record any confirmed revocations.
             let applies = if policy.resumed_any() {
                 Some(apply_and_record(
                     env,
                     out,
                     json,
                     &store,
-                    &support,
                     &mut log,
+                    Restarts::Refused,
                     skip_records,
                 )?)
             } else {
@@ -236,11 +266,11 @@ fn apply_and_record(
     out: &mut dyn Write,
     json: bool,
     store: &Store,
-    support: &Path,
     log: &mut RotatingLog,
+    restarts: Restarts,
     skip_records: bool,
 ) -> Result<Applies, CommandError> {
-    let nodes = apply_nodes(env, out, json, store, support, log)?;
+    let nodes = apply_nodes(env, out, json, store, store.dir(), restarts, log)?;
     let revocations = record_revocations(env, store, log, skip_records)?;
     Ok(Applies { nodes, revocations })
 }
@@ -286,11 +316,12 @@ fn apply_nodes(
     json: bool,
     store: &Store,
     support: &Path,
+    restarts: Restarts,
     log: &mut RotatingLog,
 ) -> Result<Vec<NodeOutcome>, CommandError> {
     let mut progress = Vec::new();
     let sink: &mut dyn Write = if json { &mut progress } else { out };
-    nodes::apply_behind(env, sink, store, support, &mut |node, at| {
+    nodes::apply_behind(env, sink, store, support, restarts, &mut |node, at| {
         say_as(log, at, "apply", &node.log_line())
     })
 }

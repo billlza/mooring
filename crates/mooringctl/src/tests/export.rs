@@ -197,14 +197,11 @@ fn an_acceptance_that_starts_the_abuse_guard_waits_for_an_apply() {
     assert!(!out.exists());
 }
 
-/// A user added before their first payment (`user add --unpaid`) is
-/// suspended at expiry and served nowhere, so their acceptance brings them
-/// under the abuse guard in no bundle: under the shipped gate it is the
-/// bookkeeping record, and their file is exported at once with no apply in
-/// between, as the unpaid flow has it (design §9.6, §11.8). The resume
-/// that serves them, a configuration change, covers them.
+/// Consent stages a route for a suspended identity. Its profile remains
+/// unavailable until every node confirms the new generation; delivering
+/// the profile must not activate the unpaid account.
 #[test]
-fn an_unpaid_users_agreement_needs_no_apply_before_the_export() {
+fn a_suspended_users_first_guarded_export_waits_for_every_node() {
     let now = UnixTime::from_secs(NOW);
     let deployment = fixture(|parts| {
         parts.users[0].agreement = None;
@@ -219,23 +216,49 @@ fn an_unpaid_users_agreement_needs_no_apply_before_the_export() {
     assert_eq!(harness.abuse_guard, AbuseGuardAgreement::SHIPPED);
     let agreed = harness.run(&["user", "agree", user.as_str()]);
     assert_eq!(agreed.code, 0, "{}", agreed.stderr);
-    assert_eq!(
-        agreed.stdout,
-        format!(
-            "recorded: user {user} accepted agreement revision {} on {} (UTC); no node apply is needed\n",
-            AgreementVersion::CURRENT,
-            CalendarDate::utc_of(now).unwrap()
-        )
+    assert!(
+        agreed
+            .stdout
+            .contains("every node it holds needs `node apply`")
     );
-    let after = store(&harness).load().unwrap().deployment;
-    assert_eq!(after.config_generation(), deployment.config_generation());
-    assert_eq!(after.nodes(), deployment.nodes());
+    let saved = store(&harness);
+    let after = saved.load().unwrap().deployment;
+    let generation = after.config_generation();
+    assert_eq!(generation, deployment.config_generation().next().unwrap());
     let out = folder.join("user.json");
-    let written = harness.run(&["user", "export", user.as_str(), "--out", arg(&out)]);
+    let args = ["user", "export", user.as_str(), "--out", arg(&out)];
+    assert_eq!(after.nodes().len(), 2);
+    for node in after.nodes().values() {
+        let blocked = harness.run(&args);
+        assert_eq!(blocked.code, EXIT_LOCAL);
+        assert!(
+            blocked.stderr.contains("it confirmed generation"),
+            "{}",
+            blocked.stderr
+        );
+        assert!(!out.exists());
+        let mut applied = *node.lifecycle.applied().unwrap();
+        applied.config_generation = generation;
+        saved
+            .record(
+                generation,
+                mooring_model::Bookkeeping::Applied {
+                    node: node.id.clone(),
+                    applied,
+                },
+            )
+            .unwrap();
+    }
+    let final_state = saved.load().unwrap().deployment;
+    assert!(matches!(
+        final_state.users()[&user].status,
+        UserStatus::Suspended { .. }
+    ));
+    let written = harness.run(&args);
     assert_eq!(written.code, 0, "{}", written.stderr);
     assert_eq!(
         fs::read(&out).unwrap(),
-        expected(&after, &user, ExportFormat::SingBoxJson)
+        expected(&final_state, &user, ExportFormat::SingBoxJson)
     );
 }
 

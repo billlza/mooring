@@ -11,7 +11,7 @@ use mooring_model::ids::UserId;
 
 use crate::error::{RenderError, RenderErrorKind};
 use crate::tests::support::{GUARD_OPEN, fixtures, node};
-use crate::vps::served::{Identity, served, user_exits};
+use crate::vps::served::{Identity, identities, user_exits};
 
 fn source_of(user: &UserId) -> Ipv4Addr {
     user_source(&OpaqueUserId::new(user.as_str()).unwrap())
@@ -37,7 +37,9 @@ fn colliding_pair() -> (UserId, UserId) {
 fn each_served_user_has_its_own_source_and_the_probe_none() {
     for fixture in fixtures() {
         for (id, node) in fixture.deployment.nodes() {
-            let served = served(&fixture.deployment, node, &fixture.secrets, GUARD_OPEN).unwrap();
+            let served = identities(&fixture.deployment, node, &fixture.secrets, GUARD_OPEN)
+                .unwrap()
+                .served;
             let exits = user_exits(id, &served).unwrap();
             let users: Vec<&UserId> = served
                 .iter()
@@ -68,13 +70,14 @@ fn two_users_sharing_an_address_on_a_node_are_refused() {
     assert_eq!(source_of(&first), source_of(&second));
     let fixture = mooring_fixtures::one_node_one_user().unwrap();
     let lon1 = node("lon1");
-    let mut served = served(
+    let mut served = identities(
         &fixture.deployment,
         fixture.deployment.node(&lon1).unwrap(),
         &fixture.secrets,
         GUARD_OPEN,
     )
-    .unwrap();
+    .unwrap()
+    .served;
     let template = served[0].clone();
     assert!(matches!(template.identity, Identity::User(_)));
     served.clear();
