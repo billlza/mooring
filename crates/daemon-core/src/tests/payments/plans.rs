@@ -18,7 +18,7 @@ use super::{DAY, NOW, Terms, decode, document, id, live, order, pilot_users, sec
 use crate::payments::{
     Applied, Checked, GrantOutcome, HeldReason, LedgerError, LedgerEvent, LinkTaken,
     MAX_FILE_PLANS, MAX_PLAN_FILE_BYTES, MAX_STORED_PLANS, OrderTerms, PaymentLedger, PlanBook,
-    PlanBookError, PlanFile, PlanFileError, PlanId, PlanVerdict, Refusal, Stored, StoredPlan,
+    PlanBookError, PlanFile, PlanFileError, PlanId, PlanVerdict, Refusal, Sale, Stored, StoredPlan,
     StripeId, Verdict, Verdicts,
 };
 
@@ -178,7 +178,7 @@ fn every_live_file_the_portal_reads_is_read() {
         (plan.days.get(), plan.traffic_gb.get(), plan.amount.get()),
         (3660, 100_000, 10_000_000)
     );
-    assert_eq!(plan.payment_link_id, plink(&longest));
+    assert_eq!(plan.sale, Sale::PaymentLinkId(plink(&longest)));
     let mut lowest = file_of(vec![listed("1", "month", 1, 1, "x_y")]);
     lowest["plans"][0]["days"] = json!(1);
     lowest["plans"][0]["payment_link_id"] = json!("plink_1");
@@ -624,7 +624,10 @@ fn a_file_that_puts_other_terms_on_a_kept_plan_s_link_is_refused() {
             book.stored(&file),
             taken(
                 &plan.id.to_string(),
-                &plan.payment_link_id.as_str()["plink_".len()..],
+                match &plan.sale {
+                    Sale::PaymentLinkId(link) => &link.as_str()["plink_".len()..],
+                    Sale::Introductory(_) => panic!("expected a link"),
+                },
                 kept
             ),
             "{other}"
@@ -754,6 +757,7 @@ fn a_grant_s_terms_are_judged_by_the_plans_kept() {
     assert_eq!(
         book.judge(&terms),
         PlanVerdict::Sells {
+            offers: Vec::new(),
             links: vec![plink("1Month")]
         }
     );
@@ -797,12 +801,14 @@ fn a_grant_s_terms_are_judged_by_the_plans_kept() {
     assert_eq!(
         moved.judge(&terms),
         PlanVerdict::Sells {
+            offers: Vec::new(),
             links: vec![plink("1Month"), plink("2Month")]
         }
     );
     assert_eq!(
         moved.judge(&terms_of(Terms::pack(PACK, "pilotusera").grant(1))),
         PlanVerdict::Sells {
+            offers: Vec::new(),
             links: vec![plink("1Pack")]
         }
     );
@@ -1107,4 +1113,76 @@ fn a_grant_held_for_its_plan_is_of_version_6() {
             assert_eq!(as_5.unwrap(), ledger);
         }
     }
+}
+
+/// An order-specific subscription offer alongside one ordinary Payment Link.
+pub(super) fn offer_file() -> Value {
+    let mut catalogue = file_of(vec![listed("plan-month", "month", 100, 1350, "1Month")]);
+    catalogue["manage_subscription_url"] = Value::Null;
+    catalogue["introductory"] = json!({
+        "id": "first-12", "days": 30, "traffic_gb": 100, "first_amount": 800,
+        "renewal_amount": 1350, "periods": 12, "price": "price_Monthly",
+        "coupon": "FIRST-8", "cancel_portal_configuration": "bpc_Cancel"
+    });
+    catalogue
+}
+
+#[test]
+fn an_introductory_order_and_renewal_are_sold_at_different_prices() {
+    let file = parse(&offer_file()).expect("the current Moorlight catalogue must be readable");
+    let (book, counts) = PlanBook::default().stored(&file).unwrap();
+    assert_eq!(counts.listed, 2);
+    let mut first = month_auto(FIRST, "pilotusera", None).grant(1);
+    first["plan"] = json!("first-12");
+    let mut renewal = month_auto(RENEWAL, "pilotusera", Some(FIRST)).grant(2);
+    renewal["plan"] = json!("first-12");
+    for (entry, correct, wrong) in [(&mut first, 800, 1350), (&mut renewal, 1350, 800)] {
+        entry["amount"] = json!(correct);
+        assert!(matches!(
+            book.judge(&terms_of(entry.clone())),
+            PlanVerdict::Sells { .. }
+        ));
+        entry["amount"] = json!(wrong);
+        assert_eq!(book.judge(&terms_of(entry.clone())), PlanVerdict::Differs);
+    }
+    let saved = serde_json::to_vec(&book).unwrap();
+    assert_eq!(serde_json::from_slice::<PlanBook>(&saved).unwrap(), book);
+}
+
+#[test]
+fn retained_offers_keep_their_source_and_invalid_offers_never_replace_it() {
+    let original = offer_file();
+    let (initial, _) = PlanBook::default()
+        .stored(&parse(&original).unwrap())
+        .unwrap();
+    for (pointer, bad) in [
+        ("/introductory/id", json!("plan-month")),
+        ("/introductory/price", json!("prod_Monthly")),
+        ("/introductory/coupon", json!("bad coupon")),
+        ("/introductory/periods", json!(61)),
+        ("/introductory/renewal_amount", json!(799)),
+        ("/introductory/first_amount", json!(0)),
+        (
+            "/introductory/cancel_portal_configuration",
+            json!("not-a-configuration"),
+        ),
+        (
+            "/manage_subscription_url",
+            json!("https://billing.stripe.com/p/login/portal"),
+        ),
+    ] {
+        let mut file = original.clone();
+        *file.pointer_mut(pointer).unwrap() = bad;
+        assert!(parse(&file).is_err(), "{pointer}");
+    }
+    let mut different = original;
+    different["introductory"]["traffic_gb"] = json!(99);
+    assert!(initial.stored(&parse(&different).unwrap()).is_err());
+    different["introductory"]["coupon"] = json!("NEW-8");
+    let (both, counts) = initial.stored(&parse(&different).unwrap()).unwrap();
+    assert_eq!((counts.listed, counts.new, counts.earlier), (2, 1, 1));
+    assert_eq!(both.plans().iter().filter(|p| !p.current).count(), 1);
+    let mut ambiguous = serde_json::to_value(&both).unwrap();
+    ambiguous[0]["payment_link_id"] = json!("plink_Other");
+    assert!(serde_json::from_value::<PlanBook>(ambiguous).is_err());
 }

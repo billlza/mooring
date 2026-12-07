@@ -791,12 +791,16 @@ impl PaymentLedger {
             // A renewal's links are its own plan's, as a first order's are:
             // the portal lists a renewal at its first order's terms, so its
             // subscription was begun on one of them.
-            let payment_links = plans.links_for(&terms);
+            let (payment_links, offers) = match plans.judge(&terms) {
+                PlanVerdict::Sells { links, offers } => (links, offers),
+                _ => (Vec::new(), Vec::new()),
+            };
             Confirmable {
                 order,
                 terms,
                 first,
                 payment_links,
+                offers,
             }
         };
         let mut missing = check.missing.into_iter();

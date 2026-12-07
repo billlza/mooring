@@ -74,16 +74,37 @@ pub(crate) fn plans_line(book: &PlanBook) -> String {
         return "plans kept: none: grants are applied at the terms the portal lists (`mooringctl portal plans set <file>` keeps the portal's live plan file)".to_owned();
     }
     let current = book.plans().iter().filter(|plan| plan.current).count();
+    let proof = if book
+        .plans()
+        .iter()
+        .any(|p| matches!(p.sale, mooring_daemon_core::payments::Sale::Introductory(_)))
+    {
+        "its Payment Link or its per-order subscription Checkout and renewal invoice match the catalogue"
+    } else {
+        "it was paid on that plan's Payment Link"
+    };
     format!(
-        "plans kept: {current} current, {} of earlier files: a live grant is granted only at the terms of a plan kept and, with the check against Stripe, only when it was paid on that plan's Payment Link; any other is held",
+        "plans kept: {current} current, {} of earlier files: a live grant is granted only at the terms of a plan kept and, with the check against Stripe, only when {proof}; any other is held",
         book.plans().len() - current
     )
 }
 
 /// One plan kept, as `set` and `portal payments` list it.
 pub(crate) fn plan_line(plan: &StoredPlan) -> String {
+    let source = match &plan.sale {
+        mooring_daemon_core::payments::Sale::PaymentLinkId(link) => {
+            format!("Payment Link {}", link.as_str())
+        }
+        mooring_daemon_core::payments::Sale::Introductory(offer) => format!(
+            "per-order Checkout, then {} {}, Price {}, coupon {}",
+            offer.renewal_amount,
+            plan.currency.as_str(),
+            offer.price.as_str(),
+            offer.coupon
+        ),
+    };
     format!(
-        "  {} ({}): {}, {} days, {} GB ({} bytes), {} {}, Payment Link {}",
+        "  {} ({}): {}, {} days, {} GB ({} bytes), {} {}, {source}",
         plan.id,
         if plan.current { "current" } else { "earlier" },
         plan.kind.as_str(),
@@ -92,7 +113,6 @@ pub(crate) fn plan_line(plan: &StoredPlan) -> String {
         plan.traffic_gb.get().saturating_mul(GB),
         plan.amount,
         plan.currency.as_str(),
-        plan.payment_link_id.as_str()
     )
 }
 

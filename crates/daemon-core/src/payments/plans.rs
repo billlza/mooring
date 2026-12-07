@@ -6,15 +6,14 @@
 //! portal. While any are stored, a live grant that would give a period or
 //! a pack is granted only when its plan, kind, days, traffic, amount and
 //! currency are those of a stored plan; and the check against Stripe, when
-//! it is on, confirms it only when it was paid on a Payment Link of that
-//! plan. The check against Stripe proves what was paid; this proves what
+//! it is on, confirms its Payment Link or the terms of its per-order subscription Checkout. The check against Stripe proves what was paid; this proves what
 //! it buys.
 //!
 //! - **The file** is the portal's (its `docs/payments.md`, section 4:
 //!   format `mooring-portal-payments`, version 1), refused wherever the
 //!   portal refuses it (its `crates/core/src/payment/catalogue.rs`), and
 //!   of Stripe's live mode only: a rehearsal's grants are not checked. The
-//!   test mode's own keys (`renewal_amount`, `introductory`) are read only
+//!   legacy per-plan test keys (`renewal_amount`, `introductory`) are read only
 //!   as absent, `null` or `false`, which a live file of any portal build
 //!   may write.
 //! - **Every plan stored stays known**: a new file marks its plans current
@@ -156,8 +155,8 @@ pub enum PlanBookError {
 /// so that the link a payment was made on decides what it buys.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "plan {plan} is sold on {}, the Payment Link of plan {kept} kept at other terms; new terms need a new Payment Link",
-    .link.as_str()
+    "plan {plan} is sold on {}, the {} of plan {kept} kept at other terms; new terms need a new {}",
+    .link.as_str(), source_name(.link), source_name(.link)
 )]
 pub struct LinkTaken {
     /// The file's plan.
@@ -166,6 +165,14 @@ pub struct LinkTaken {
     pub link: StripeId,
     /// The plan kept on that link.
     pub kept: PlanId,
+}
+
+fn source_name(id: &StripeId) -> &'static str {
+    if id.as_str().starts_with("price_") {
+        "Price and coupon combination"
+    } else {
+        "Payment Link"
+    }
 }
 
 /// A plan the Mac knows: one plan of a stored plan file.
@@ -185,11 +192,67 @@ pub struct StoredPlan {
     pub amount: NonZeroU64,
     /// The currency.
     pub currency: Currency,
-    /// The Payment Link the plan is sold on.
-    pub payment_link_id: StripeId,
+    /// The Stripe object(s) on which these terms are sold.
+    #[serde(flatten)]
+    pub sale: Sale,
     /// Whether the latest file stored lists it. One no file lists any more
     /// is kept for the orders paid on it before.
     pub current: bool,
+}
+
+/// How the portal sells the plan. The link variant retains the existing
+/// settings-file representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sale {
+    /// An ordinary Stripe Payment Link.
+    PaymentLinkId(StripeId),
+    /// A per-order subscription Checkout using this Price and coupon.
+    Introductory(Offer),
+}
+
+/// The recurring price and the first-invoice discount in the local catalogue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Offer {
+    /// The recurring Stripe Price.
+    pub price: StripeId,
+    /// Stripe's coupon ID (which may contain a hyphen).
+    pub coupon: String,
+    /// Full price in the currency's hundredths.
+    pub renewal_amount: NonZeroU64,
+    /// Number of periods in the portal's commitment.
+    pub periods: NonZeroU32,
+}
+
+/// The terms used for an independent Stripe read of a per-order Checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutOffer {
+    /// The first charge in the catalogue.
+    pub first_amount: NonZeroU64,
+    /// Days between recurring charges.
+    pub days: NonZeroU32,
+    /// The recurring price and first-invoice discount.
+    pub offer: Offer,
+}
+
+impl Sale {
+    fn identity(&self) -> &StripeId {
+        match self {
+            Self::PaymentLinkId(link) => link,
+            Self::Introductory(offer) => &offer.price,
+        }
+    }
+
+    fn shares_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::PaymentLinkId(left), Self::PaymentLinkId(right)) => left == right,
+            (Self::Introductory(left), Self::Introductory(right)) => {
+                left.price == right.price && left.coupon == right.coupon
+            }
+            _ => false,
+        }
+    }
 }
 
 impl StoredPlan {
@@ -208,7 +271,11 @@ impl StoredPlan {
             && self.kind == terms.plan_kind
             && self.days == terms.days
             && self.traffic_gb.get().checked_mul(GB) == Some(terms.traffic_bytes.get())
-            && self.amount == terms.amount
+            && terms.amount
+                == match &self.sale {
+                    Sale::Introductory(offer) if terms.renewal_of.is_some() => offer.renewal_amount,
+                    _ => self.amount,
+                }
             && self.currency == terms.currency
     }
 
@@ -226,11 +293,36 @@ impl StoredPlan {
         if !CURRENCIES.contains(&self.currency.as_str()) {
             return Some("its currency is not one the portal prices in");
         }
-        let link = self.payment_link_id.as_str().strip_prefix(PAYMENT_LINK_ID);
-        if !link.is_some_and(|rest| word(rest, false)) {
-            return Some("its payment_link_id must be plink_ and 1 to 128 letters or digits");
+        match &self.sale {
+            Sale::PaymentLinkId(link) => (!link
+                .as_str()
+                .strip_prefix(PAYMENT_LINK_ID)
+                .is_some_and(|s| word(s, false)))
+            .then_some("its payment_link_id must be plink_ and 1 to 128 letters or digits"),
+            Sale::Introductory(offer) => {
+                if self.kind != PortalPlanKind::MonthAuto
+                    || offer.periods.get() > 60
+                    || offer.renewal_amount <= self.amount
+                    || offer.renewal_amount.get() > MAX_AMOUNT
+                {
+                    return Some("invalid introductory subscription period or price");
+                }
+                if !offer
+                    .price
+                    .as_str()
+                    .strip_prefix("price_")
+                    .is_some_and(|s| word(s, true))
+                    || !(1..=64).contains(&offer.coupon.len())
+                    || !offer
+                        .coupon
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                {
+                    return Some("invalid introductory Price or coupon ID");
+                }
+                None
+            }
         }
-        None
     }
 }
 
@@ -250,8 +342,10 @@ pub enum PlanVerdict {
     /// The terms are a known plan's, sold on these Payment Links (one, or
     /// more when the plan moved to another link at the same terms).
     Sells {
-        /// The links.
+        /// The accepted static links, empty for an exclusively per-order offer.
         links: Vec<StripeId>,
+        /// Per-order Checkout offers matching this phase of the subscription.
+        offers: Vec<CheckoutOffer>,
     },
     /// No plan of the grant's id is known.
     Unknown,
@@ -307,7 +401,7 @@ impl PlanBook {
         for plan in &file.plans {
             let on_link = plans
                 .iter()
-                .position(|known| known.payment_link_id == plan.payment_link_id);
+                .position(|known| known.sale.shares_source(&plan.sale));
             match on_link {
                 Some(at) if plans[at].same_plan(plan) => {
                     plans.remove(at);
@@ -315,7 +409,7 @@ impl PlanBook {
                 Some(at) => {
                     return Err(LinkTaken {
                         plan: plan.id.clone(),
-                        link: plan.payment_link_id.clone(),
+                        link: plan.sale.identity().clone(),
                         kept: plans[at].id.clone(),
                     });
                 }
@@ -346,16 +440,22 @@ impl PlanBook {
         if !self.plans.iter().any(|plan| plan.id == terms.plan) {
             return PlanVerdict::Unknown;
         }
-        let links: Vec<StripeId> = self
-            .plans
-            .iter()
-            .filter(|plan| plan.sells(terms))
-            .map(|plan| plan.payment_link_id.clone())
-            .collect();
-        if links.is_empty() {
+        let mut links = Vec::new();
+        let mut offers = Vec::new();
+        for plan in self.plans.iter().filter(|plan| plan.sells(terms)) {
+            match &plan.sale {
+                Sale::PaymentLinkId(link) => links.push(link.clone()),
+                Sale::Introductory(offer) => offers.push(CheckoutOffer {
+                    first_amount: plan.amount,
+                    days: plan.days,
+                    offer: offer.clone(),
+                }),
+            }
+        }
+        if links.is_empty() && offers.is_empty() {
             PlanVerdict::Differs
         } else {
-            PlanVerdict::Sells { links }
+            PlanVerdict::Sells { links, offers }
         }
     }
 
@@ -364,7 +464,7 @@ impl PlanBook {
     #[must_use]
     pub fn links_for(&self, terms: &OrderTerms) -> Vec<StripeId> {
         match self.judge(terms) {
-            PlanVerdict::Sells { links } => links,
+            PlanVerdict::Sells { links, .. } => links,
             PlanVerdict::Off | PlanVerdict::Unknown | PlanVerdict::Differs => Vec::new(),
         }
     }
@@ -383,7 +483,7 @@ impl TryFrom<Vec<StoredPlan>> for PlanBook {
         for (at, plan) in plans.iter().enumerate() {
             let shared = plans[..at]
                 .iter()
-                .any(|earlier| earlier.payment_link_id == plan.payment_link_id);
+                .any(|earlier| earlier.sale.shares_source(&plan.sale));
             if shared {
                 return Err(PlanBookError::SharedLink);
             }
@@ -423,6 +523,21 @@ struct PlanFileDoc {
     currency: Currency,
     plans: Vec<FilePlan>,
     manage_subscription_url: Option<String>,
+    introductory: Option<FileOffer>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileOffer {
+    id: PlanId,
+    days: NonZeroU32,
+    traffic_gb: NonZeroU64,
+    first_amount: NonZeroU64,
+    renewal_amount: NonZeroU64,
+    periods: NonZeroU32,
+    price: StripeId,
+    coupon: String,
+    cancel_portal_configuration: String,
 }
 
 /// A plan of the file, as read.
@@ -486,7 +601,7 @@ impl PlanFile {
                 traffic_gb: plan.traffic_gb,
                 amount: plan.amount,
                 currency: doc.currency.clone(),
-                payment_link_id: plan.payment_link_id,
+                sale: Sale::PaymentLinkId(plan.payment_link_id),
                 current: true,
             };
             if let Some(why) = stored.fault() {
@@ -509,7 +624,7 @@ impl PlanFile {
             let shared = pages.contains(&plan.payment_link)
                 || plans
                     .iter()
-                    .any(|earlier| earlier.payment_link_id == stored.payment_link_id);
+                    .any(|earlier| earlier.sale.shares_source(&stored.sale));
             if shared {
                 return Err(fault("its Payment Link is another plan's"));
             }
@@ -528,6 +643,43 @@ impl PlanFile {
             .any(|plan| plan.kind == PortalPlanKind::MonthAuto);
         if manage.is_none() && renews {
             return Err(PlanFileError::NoManageUrl);
+        }
+        if let Some(offer) = doc.introductory {
+            let fault = |why| PlanFileError::Plan {
+                plan: offer.id.clone(),
+                why,
+            };
+            if renews || manage.is_some() || plans.iter().any(|p| p.id == offer.id) {
+                return Err(fault(
+                    "the introductory offer needs its own ID and replaces ordinary renewing sales",
+                ));
+            }
+            if !offer
+                .cancel_portal_configuration
+                .strip_prefix("bpc_")
+                .is_some_and(|s| word(s, true))
+            {
+                return Err(fault("invalid cancellation portal configuration"));
+            }
+            let plan = StoredPlan {
+                id: offer.id.clone(),
+                kind: PortalPlanKind::MonthAuto,
+                days: offer.days,
+                traffic_gb: offer.traffic_gb,
+                amount: offer.first_amount,
+                currency: doc.currency,
+                sale: Sale::Introductory(Offer {
+                    price: offer.price,
+                    coupon: offer.coupon,
+                    renewal_amount: offer.renewal_amount,
+                    periods: offer.periods,
+                }),
+                current: true,
+            };
+            if let Some(why) = plan.fault() {
+                return Err(fault(why));
+            }
+            plans.push(plan);
         }
         Ok(Self { plans })
     }

@@ -103,6 +103,7 @@ fn first_order(order: &'static str, terms_of: &Terms) -> Confirmable {
         order: OrderId::parse(order).unwrap(),
         terms: terms(terms_of.grant(1)),
         first: None,
+        offers: Vec::new(),
         payment_links: Vec::new(),
     }
 }
@@ -117,6 +118,7 @@ fn renewal() -> Confirmable {
         order: OrderId::parse(RENEWAL).unwrap(),
         terms: terms(renewed),
         first: Some(terms(month_auto(FIRST, None).grant(1))),
+        offers: Vec::new(),
         payment_links: Vec::new(),
     }
 }
@@ -1118,4 +1120,203 @@ fn a_renewal_listed_at_another_plan_s_terms_is_refused_for_its_link() {
             found: "plink_1Auto".to_owned()
         }))
     );
+}
+
+/// Use the actual live catalogue shape and both entries of the portal feed.
+/// The Stripe responses themselves remain synthetic.
+fn introductory_orders() -> (crate::payments::PlanBook, crate::payments::FeedPage) {
+    use super::plans::{offer_file, parse};
+    let (book, _) = crate::payments::PlanBook::default()
+        .stored(&parse(&offer_file()).unwrap())
+        .unwrap();
+    let mut first = month_auto(FIRST, None).grant(1);
+    first["plan"] = json!("first-12");
+    let mut renewal = month_auto(RENEWAL, Some(FIRST)).grant(2);
+    renewal["plan"] = json!("first-12");
+    renewal["amount"] = json!(1350);
+    renewal["paid_at"] = json!(PAID_AT + 30 * DAY);
+    renewal["recorded_at"] = json!(PAID_AT + 30 * DAY + 100);
+    (book, live(0, vec![first, renewal]))
+}
+
+fn introductory_checkout() -> Value {
+    let mut item = subscription_checkout("cs_live_intro");
+    let fields = json!({
+        "metadata":{"moorlight_order":FIRST}, "amount_subtotal":1350,
+        "allowed_payment_method_types":["card"],
+        "discounts":[{"coupon":"FIRST-8","promotion_code":null}],
+        "total_details":{"amount_discount":550,"amount_shipping":null,"amount_tax":0},
+        "line_items":{"object":"list","has_more":false,"data":[{
+            "quantity":1,"price":{"id":"price_Monthly","currency":"gbp","unit_amount":1350,
+            "recurring":{"interval":"day","interval_count":30}}
+        }]}
+    });
+    item.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    item
+}
+
+fn introductory_invoice() -> Value {
+    let mut item = invoice(INVOICE);
+    let fields = json!({
+        "amount_due":1350,"total":1350,"amount_paid":1350,"amount_paid_off_stripe":0,"discounts":[],
+        "parent":{"type":"subscription_details","subscription_details":{
+            "subscription":SUBSCRIPTION,"metadata":{"moorlight_order":FIRST}}},
+        "lines":{"object":"list","has_more":false,"data":[{
+            "quantity":1,"currency":"gbp","amount":1350,
+            "pricing":{"type":"price_details","price_details":{"price":"price_Monthly"}},
+            "parent":{"type":"subscription_item_details","subscription_item_details":{
+                "subscription":SUBSCRIPTION,"proration":false}}
+        }]}
+    });
+    item.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    item
+}
+
+fn offer_targets() -> (Confirmable, Confirmable) {
+    let (book, page) = introductory_orders();
+    let checked = PaymentLedger::new()
+        .apply_checked(&page, &pilot_users(), NOW, false, &book, &Verdicts::new())
+        .unwrap();
+    let Checked::Unconfirmed { next, mut rest } = checked else {
+        panic!("both payments need Stripe evidence");
+    };
+    assert_eq!(rest.len(), 1);
+    (*next, rest.remove(0))
+}
+
+#[test]
+fn discounted_checkout_and_full_renewal_are_confirmed_once_at_the_paid_terms() {
+    let (book, page) = introductory_orders();
+    let (first, renewal) = offer_targets();
+    let start = ask(Lookup::start(first.clone()));
+    assert!(start.url().contains("expand%5B%5D=data.line_items"));
+    let checkout = list(vec![introductory_checkout()], false);
+    let first_result = done(start.read(&checkout).unwrap());
+    let invoices = ask(ask(Lookup::start(renewal.clone())).read(&checkout).unwrap());
+    assert_eq!(invoices.url(), invoices_url(SUBSCRIPTION, None));
+    let renewed = done(
+        invoices
+            .read(&list(vec![introductory_invoice()], false))
+            .unwrap(),
+    );
+    assert_eq!(first_result, Verdict::Confirmed);
+    assert_eq!(renewed, Verdict::Confirmed);
+    let said = [(first.order, first_result), (renewal.order, renewed)]
+        .into_iter()
+        .collect();
+    let result = PaymentLedger::new()
+        .apply_checked(&page, &pilot_users(), NOW, false, &book, &said)
+        .unwrap();
+    let Checked::Applied(applied) = result else {
+        panic!("complete evidence must settle the page");
+    };
+    assert_eq!(applied.events.len(), 2);
+    assert!(applied.events.iter().all(|entry| matches!(
+        entry,
+        crate::payments::LedgerEvent::Granted {
+            confirmed: true,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn another_discount_price_order_or_method_cannot_start_or_renew_the_offer() {
+    let (first, renewal) = offer_targets();
+    for (field, bad) in [
+        ("/client_reference_id", json!("other")),
+        ("/metadata/moorlight_order", json!("other")),
+        ("/metadata", Value::Null),
+        ("/payment_link", json!("plink_NotThisOffer")),
+        ("/subscription", Value::Null),
+        ("/amount_total", json!(1350)),
+        ("/amount_subtotal", json!(800)),
+        ("/currency", json!("usd")),
+        ("/allowed_payment_method_types", json!(["card", "link"])),
+        ("/discounts/0/coupon", json!("OTHER")),
+        ("/discounts/0/promotion_code", json!("promo_X")),
+        ("/total_details/amount_discount", json!(549)),
+        ("/total_details/amount_tax", json!(1)),
+        ("/line_items/data/0/price/id", json!("price_Other")),
+        ("/line_items/data/0/price/unit_amount", json!(800)),
+        (
+            "/line_items/data/0/price/recurring/interval_count",
+            json!(31),
+        ),
+        ("/line_items/data/0/quantity", json!(2)),
+        ("/line_items/has_more", json!(true)),
+        ("/line_items", Value::Null),
+    ] {
+        let mut item = introductory_checkout();
+        *item.pointer_mut(field).unwrap() = bad;
+        let body = list(vec![item], false);
+        for target in [&first, &renewal] {
+            assert!(
+                matches!(
+                    ask(Lookup::start(target.clone())).read(&body).unwrap(),
+                    Next::Done(Verdict::Refused(_))
+                ),
+                "{field}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_renewal_must_bill_the_original_subscription_for_one_full_price_period() {
+    let (_, renewal) = offer_targets();
+    let checkout = list(vec![introductory_checkout()], false);
+    let step = ask(ask(Lookup::start(renewal.clone())).read(&checkout).unwrap());
+    for (field, bad) in [
+        ("/id", json!("in_other")),
+        ("/amount_paid", json!(800)),
+        ("/total", json!(800)),
+        ("/amount_paid_off_stripe", json!(1350)),
+        ("/discounts", json!(["di_unexpected"])),
+        ("/billing_reason", json!("subscription_create")),
+        ("/currency", json!("usd")),
+        (
+            "/parent/subscription_details/metadata/moorlight_order",
+            json!("other"),
+        ),
+        (
+            "/parent/subscription_details/subscription",
+            json!("sub_other"),
+        ),
+        ("/lines", Value::Null),
+        ("/lines/has_more", json!(true)),
+        ("/lines/data/0/quantity", json!(2)),
+        (
+            "/lines/data/0/pricing/price_details/price",
+            json!("price_Other"),
+        ),
+        (
+            "/lines/data/0/parent/subscription_item_details/proration",
+            json!(true),
+        ),
+        (
+            "/lines/data/0/parent/subscription_item_details/subscription",
+            json!("sub_wrong"),
+        ),
+    ] {
+        let mut item = introductory_invoice();
+        *item.pointer_mut(field).unwrap() = bad;
+        assert!(
+            matches!(
+                done(step.clone().read(&list(vec![item], false)).unwrap()),
+                Verdict::Refused(_)
+            ),
+            "{field}"
+        );
+    }
+    let mut crossed = renewal;
+    crossed.first.as_mut().unwrap().user = super::id("pilotuserb");
+    assert!(matches!(
+        done(ask(Lookup::start(crossed)).read(&checkout).unwrap()),
+        Verdict::Refused(_)
+    ));
 }

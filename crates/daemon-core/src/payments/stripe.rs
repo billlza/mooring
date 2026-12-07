@@ -21,6 +21,8 @@
 //! the rest of each object, the payer's name, email and address among
 //! them, is skipped unread.
 
+mod offer;
+
 use mooring_model::UnixTime;
 use mooring_model::date::SECS_PER_DAY;
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,7 @@ use super::error::printable;
 use super::feed::{OrderTerms, PortalPlanKind};
 use super::ids::OrderId;
 use super::ledger::HeldReason;
+use super::plans::CheckoutOffer;
 
 /// Stripe's API.
 pub const STRIPE_API: &str = "https://api.stripe.com";
@@ -129,6 +132,8 @@ pub struct Confirmable {
     /// check lets through is at the terms of a known plan, which has its
     /// link.
     pub payment_links: Vec<StripeId>,
+    /// Approved per-order subscription offers for this grant.
+    pub offers: Vec<CheckoutOffer>,
 }
 
 /// What Stripe said of a grant.
@@ -222,6 +227,14 @@ pub enum Difference {
         /// Stripe's billing reason, or `none`.
         found: String,
     },
+    /// Missing or inconsistent evidence for the first discounted subscription charge.
+    #[error("its per-order Checkout does not match the order, Price, coupon or card terms")]
+    IntroductoryCheckout,
+    /// The renewal invoice does not identify the same order, subscription and Price.
+    #[error(
+        "its renewal invoice does not match its original order, subscription and recurring Price"
+    )]
+    IntroductoryInvoice,
     /// A checkout on a Payment Link of none of the order's plans.
     #[error("its checkout was on Payment Link {found}, not one of its plan's")]
     PaymentLink {
@@ -283,17 +296,48 @@ struct Checkout {
     subscription: Option<StripeId>,
     #[serde(deserialize_with = "Option::deserialize")]
     payment_link: Option<StripeId>,
+    #[serde(flatten)]
+    details: offer::CheckoutDetails,
 }
 
 impl Checkout {
-    /// Whether the checkout was on one of `links`; on any while there are
-    /// none to hold it to.
-    fn on_link(&self, links: &[StripeId]) -> bool {
-        links.is_empty()
-            || self
-                .payment_link
-                .as_ref()
-                .is_some_and(|link| links.contains(link))
+    fn source(
+        &self,
+        target: &Confirmable,
+        name: &OrderId,
+        original: &OrderTerms,
+    ) -> Result<Option<usize>, Difference> {
+        if target.offers.is_empty() && target.payment_links.is_empty() {
+            return Ok(None);
+        }
+        if self
+            .payment_link
+            .as_ref()
+            .is_some_and(|link| target.payment_links.contains(link))
+        {
+            return Ok(None);
+        }
+        if self.payment_link.is_none() && !target.offers.is_empty() {
+            if original.renewal_of.is_some()
+                || original.user != target.terms.user
+                || original.plan != target.terms.plan
+                || original.plan_kind != PortalPlanKind::MonthAuto
+                || original.currency != target.terms.currency
+                || original.days != target.terms.days
+                || original.traffic_bytes != target.terms.traffic_bytes
+            {
+                return Err(Difference::IntroductoryCheckout);
+            }
+            return target
+                .offers
+                .iter()
+                .position(|offer| self.details.matches(offer, name, original, self))
+                .map(Some)
+                .ok_or(Difference::IntroductoryCheckout);
+        }
+        Err(Difference::PaymentLink {
+            found: found(self.payment_link.as_ref().map(StripeId::as_str)),
+        })
     }
 }
 
@@ -310,6 +354,16 @@ struct Invoice {
     #[serde(deserialize_with = "Option::deserialize")]
     billing_reason: Option<String>,
     livemode: bool,
+    #[serde(flatten)]
+    details: offer::InvoiceDetails,
+}
+
+/// A subscription vouched for by its first paid Checkout. Keep the particular
+/// offer it matched through pagination, even when an order was paid twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Opening {
+    id: StripeId,
+    offer: Option<usize>,
 }
 
 /// One lookup at Stripe, page by page.
@@ -348,22 +402,22 @@ enum Step {
         from: u64,
         until: u64,
         after: Option<StripeId>,
-        began: Vec<StripeId>,
-        elsewhere: Option<String>,
+        began: Vec<Opening>,
+        elsewhere: Option<Difference>,
     },
     /// The paid invoices of `subscription`; then those of `rest`, the other
     /// subscriptions the first order began.
     Invoices {
-        subscription: StripeId,
+        subscription: Opening,
         after: Option<StripeId>,
-        rest: Vec<StripeId>,
+        rest: Vec<Opening>,
     },
 }
 
 impl Step {
     /// The invoices of the first of `subscriptions`, then of the others;
     /// none when there are none.
-    fn invoices(subscriptions: Vec<StripeId>) -> Option<Self> {
+    fn invoices(subscriptions: Vec<Opening>) -> Option<Self> {
         let mut subscriptions = subscriptions.into_iter();
         let subscription = subscriptions.next()?;
         Some(Self::Invoices {
@@ -456,17 +510,24 @@ impl Lookup {
                 until,
                 after: last,
                 ..
-            } => format!(
-                "{STRIPE_API}/v1/checkout/sessions?status=complete&created%5Bgte%5D={from}&created%5Blte%5D={until}&limit={PAGE_LIMIT}{}",
-                after(last)
-            ),
+            } => {
+                let lines = if self.target.offers.is_empty() {
+                    ""
+                } else {
+                    "&expand%5B%5D=data.line_items"
+                };
+                format!(
+                    "{STRIPE_API}/v1/checkout/sessions?status=complete&created%5Bgte%5D={from}&created%5Blte%5D={until}&limit={PAGE_LIMIT}{}{lines}",
+                    after(last)
+                )
+            }
             Step::Invoices {
                 subscription,
                 after: last,
                 ..
             } => format!(
                 "{STRIPE_API}/v1/invoices?subscription={}&status=paid&limit={PAGE_LIMIT}{}",
-                subscription.as_str(),
+                subscription.id.as_str(),
                 after(last)
             ),
         }
@@ -494,7 +555,12 @@ impl Lookup {
                 let page = Page::of(&list, "checkout.session")?;
                 let mut best = best;
                 for checkout in naming(&list, &name) {
-                    match judge_checkout(checkout, &target.terms, &target.payment_links) {
+                    match judge_checkout(checkout, &target.terms).and_then(|()| {
+                        checkout
+                            .source(&target, &name, &target.terms)
+                            .map(|_| ())
+                            .map_err(Refusal::Differs)
+                    }) {
                         Ok(()) => return Ok(Next::Done(Verdict::Confirmed)),
                         Err(refusal) => best = Some(closer(best, refusal)),
                     }
@@ -526,19 +592,22 @@ impl Lookup {
                     let Some(subscription) = began_subscription(checkout) else {
                         continue;
                     };
-                    if checkout.on_link(&target.payment_links) {
-                        began.push(subscription.clone());
-                    } else if elsewhere.is_none() {
-                        elsewhere =
-                            Some(found(checkout.payment_link.as_ref().map(StripeId::as_str)));
+                    let Some(original) = &target.first else {
+                        return Ok(Next::Done(Verdict::Refused(Refusal::NoFirstOrder)));
+                    };
+                    match checkout.source(&target, &name, original) {
+                        Ok(offer) => began.push(Opening {
+                            id: subscription.clone(),
+                            offer,
+                        }),
+                        Err(reason) if elsewhere.is_none() => elsewhere = Some(reason),
+                        Err(_) => {}
                     }
                 }
                 let over = Verdict::Refused(match (began.is_empty(), &elsewhere) {
                     (false, _) => Refusal::NoInvoice,
                     (true, None) => Refusal::NoSubscription,
-                    (true, Some(found)) => Refusal::Differs(Difference::PaymentLink {
-                        found: found.clone(),
-                    }),
+                    (true, Some(reason)) => Refusal::Differs(reason.clone()),
                 });
                 let step = match page.more_after {
                     Some(after) => Step::Subscriptions {
@@ -566,10 +635,14 @@ impl Lookup {
                     .iter()
                     .find(|invoice| OrderId::for_renewal(invoice.id.as_str()) == target.order)
                 {
-                    return Ok(Next::Done(match judge_invoice(invoice, &target.terms) {
-                        Ok(()) => Verdict::Confirmed,
-                        Err(refusal) => Verdict::Refused(refusal),
-                    }));
+                    return Ok(Next::Done(
+                        match judge_invoice(invoice, &target.terms)
+                            .and_then(|()| check_invoice_source(invoice, &target, &subscription))
+                        {
+                            Ok(()) => Verdict::Confirmed,
+                            Err(refusal) => Verdict::Refused(refusal),
+                        },
+                    ));
                 }
                 let over = Verdict::Refused(Refusal::NoInvoice);
                 let step = match page.more_after {
@@ -687,11 +760,7 @@ fn found(value: Option<&str>) -> String {
 /// Whether `checkout` pays the order of `terms`: paid, in live mode, of
 /// the plan's mode, in its currency and for its amount, and on one of
 /// `links` when the Mac knows the plan's.
-fn judge_checkout(
-    checkout: &Checkout,
-    terms: &OrderTerms,
-    links: &[StripeId],
-) -> Result<(), Refusal> {
+fn judge_checkout(checkout: &Checkout, terms: &OrderTerms) -> Result<(), Refusal> {
     if checkout.payment_status != "paid" {
         return Err(Refusal::Unpaid);
     }
@@ -716,11 +785,6 @@ fn judge_checkout(
     if checkout.amount_total != Some(terms.amount.get()) {
         return Err(Refusal::Differs(Difference::Amount {
             found: checkout.amount_total,
-        }));
-    }
-    if !checkout.on_link(links) {
-        return Err(Refusal::Differs(Difference::PaymentLink {
-            found: found(checkout.payment_link.as_ref().map(StripeId::as_str)),
         }));
     }
     Ok(())
@@ -759,4 +823,25 @@ fn judge_invoice(invoice: &Invoice, terms: &OrderTerms) -> Result<(), Refusal> {
         }));
     }
     Ok(())
+}
+
+/// For a per-order sale the invoice must still bill the Price established at Checkout.
+fn check_invoice_source(
+    invoice: &Invoice,
+    target: &Confirmable,
+    opening: &Opening,
+) -> Result<(), Refusal> {
+    let Some(index) = opening.offer else {
+        return Ok(());
+    };
+    let valid = target
+        .offers
+        .get(index)
+        .zip(target.terms.renewal_of.as_ref())
+        .is_some_and(|(offer, first)| invoice.details.matches(offer, &opening.id, first, invoice));
+    if valid {
+        Ok(())
+    } else {
+        Err(Refusal::Differs(Difference::IntroductoryInvoice))
+    }
 }

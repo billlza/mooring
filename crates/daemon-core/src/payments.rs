@@ -66,9 +66,9 @@ pub use ledger::{
     PaymentLedger, Pruned, RefundRecord, Settlement, Stop, StopReason, Verdicts,
 };
 pub use plans::{
-    GB, LinkTaken, MAX_FILE_PLANS, MAX_PLAN_FILE_BYTES, MAX_STORED_PLANS, PLAN_FILE_FORMAT,
-    PLAN_FILE_VERSION, PlanBook, PlanBookError, PlanFile, PlanFileError, PlanVerdict, Stored,
-    StoredPlan,
+    CheckoutOffer, GB, LinkTaken, MAX_FILE_PLANS, MAX_PLAN_FILE_BYTES, MAX_STORED_PLANS, Offer,
+    PLAN_FILE_FORMAT, PLAN_FILE_VERSION, PlanBook, PlanBookError, PlanFile, PlanFileError,
+    PlanVerdict, Sale, Stored, StoredPlan,
 };
 pub use refund::{PackUse, RefundEffect, RefundUsage, RunBegan, TakeBacks, TimeTakenBack};
 pub use settings::{

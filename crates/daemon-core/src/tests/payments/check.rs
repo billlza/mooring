@@ -134,24 +134,28 @@ fn stripe_must_confirm_each_live_grant_that_would_give() {
                 order: order(MONTH),
                 terms: month_terms.clone(),
                 first: None,
+                offers: Vec::new(),
                 payment_links: Vec::new(),
             },
             Confirmable {
                 order: order(PACK),
                 terms: terms_on(&page, PACK),
                 first: None,
+                offers: Vec::new(),
                 payment_links: Vec::new(),
             },
             Confirmable {
                 order: order(RENEWAL),
                 terms: terms_on(&page, RENEWAL),
                 first: Some(month_terms.clone()),
+                offers: Vec::new(),
                 payment_links: Vec::new(),
             },
             Confirmable {
                 order: order(ORPHAN),
                 terms: terms_on(&page, ORPHAN),
                 first: None,
+                offers: Vec::new(),
                 payment_links: Vec::new(),
             },
         ]
