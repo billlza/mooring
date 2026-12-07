@@ -149,6 +149,20 @@ pub(crate) enum UserCommand {
         #[arg(value_name = "USER_ID")]
         user: UserId,
     },
+    /// End an active or suspended user's service for good: no node serves
+    /// it from the configuration this makes. Each node holding its
+    /// credentials commits the revocation when it is applied (the nightly
+    /// apply job, `apply --now` or `node apply`), and its credentials there
+    /// are then deleted from the keychain; a user holding none is revoked
+    /// at once. It cannot be undone, so it asks first.
+    Revoke {
+        /// The user's id.
+        #[arg(value_name = "USER_ID")]
+        user: UserId,
+        /// Do not ask before revoking.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Remove a revoked user at once, on the user's request, with its
     /// label, alias and agreement record; the daemon then deletes its usage
     /// history and payment orders. The bare id stays while a node may still
@@ -302,8 +316,14 @@ pub(crate) enum PortalCommand {
         #[arg(value_enum)]
         state: OnOff,
     },
+    /// Turn the check against Stripe on or off. While it is on, the daemon
+    /// grants a live payment only once Stripe confirms it, and holds one
+    /// Stripe does not.
+    #[command(subcommand)]
+    StripeCheck(StripeCheckCommand),
     /// Stop the payment pull and delete its token. The payment ledger
-    /// stays, and what it granted still counts.
+    /// stays, and what it granted still counts; the check against Stripe
+    /// stays as it is.
     Disconnect,
     /// Print the payment pull's settings, the ledger's cursor, its last
     /// pull and any stop, and every order the portal listed with what
@@ -330,6 +350,24 @@ pub(crate) enum PortalCommand {
         #[arg(long, value_name = "PATH")]
         out: PathBuf,
     },
+}
+
+/// `portal stripe-check`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum StripeCheckCommand {
+    /// Store a restricted key of Stripe's live mode (rk_live_...) that may
+    /// only read Checkout Sessions and Invoices, typed (pasted) at the
+    /// terminal without echo or read from stdin, and turn the check on. It
+    /// may be turned on before `portal connect`; giving a new key ends a
+    /// stop for Stripe's 401 or 403.
+    On {
+        /// Read the key from stdin (whitespace around it is ignored).
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Turn the check off and delete the key: payments are then granted as
+    /// the portal lists them.
+    Off,
 }
 
 /// A switch, as typed on the command line.

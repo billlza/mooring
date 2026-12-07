@@ -797,7 +797,7 @@ fn the_use_is_recorded_on_the_refund_that_takes_a_pack_back_and_no_other() {
     }
 }
 
-/// A ledger of version 1, 2 or 3 is read, and written as version 4; none
+/// A ledger of version 1, 2, 3 or 4 is read, and written as version 5; the first three
 /// of them knew a make-up, so it has none. Version 1 recorded no use, and
 /// version 2 took a pack back whole when the usage could not tell: both
 /// such refunds wait for the usage, so their packs count in full again. A
@@ -825,8 +825,20 @@ fn earlier_versions_of_the_ledger_are_lifted() {
     );
     let current: Value = serde_json::from_slice(&ledger.encode().unwrap()).unwrap();
     let read = |value: &Value| PaymentLedger::decode(&serde_json::to_vec(value).unwrap());
+    // Versions 1 to 3 record nothing of Stripe on a grant.
+    let mut unconfirmed = current.clone();
+    for record in unconfirmed["orders"].as_array_mut().unwrap() {
+        let grant = record["grant"].as_object_mut().unwrap();
+        assert_eq!(grant.remove("confirmed"), Some(json!(false)));
+    }
+    let mut version_4 = unconfirmed.clone();
+    version_4["version"] = json!(4);
+    assert_eq!(read(&version_4).unwrap(), ledger);
+    let mut invalid = current.clone();
+    invalid["version"] = json!(4);
+    assert!(matches!(read(&invalid), Err(LedgerError::Decode(_))));
     // The same ledger as version 3 wrote it: no make-up.
-    let mut version_3 = current.clone();
+    let mut version_3 = unconfirmed.clone();
     version_3["version"] = json!(3);
     let keys = version_3.as_object_mut().unwrap();
     keys.remove("make_ups").unwrap();
@@ -836,7 +848,7 @@ fn earlier_versions_of_the_ledger_are_lifted() {
     assert!(lifted.make_ups().is_empty());
     assert_eq!(lifted.last_make_up(), 0);
     let written = String::from_utf8(lifted.encode().unwrap()).unwrap();
-    assert!(written.starts_with("{\n  \"version\": 4,"), "{written}");
+    assert!(written.starts_with("{\n  \"version\": 5,"), "{written}");
     // Version 3 knew no make-up.
     for (key, recorded) in [("make_ups", json!([])), ("last_make_up", json!(0))] {
         let mut known = version_3.clone();
@@ -874,7 +886,7 @@ fn earlier_versions_of_the_ledger_are_lifted() {
         assert_eq!(uses(&lifted, B), [None]);
         assert_eq!(counted(&lifted, B), span(now, now + DAY));
         let written = String::from_utf8(lifted.encode().unwrap()).unwrap();
-        assert!(written.starts_with("{\n  \"version\": 4,"), "{written}");
+        assert!(written.starts_with("{\n  \"version\": 5,"), "{written}");
         assert_eq!(PaymentLedger::decode(written.as_bytes()).unwrap(), lifted);
     }
     // A refund the portal dated after Mooring applied it: the use counts
@@ -896,11 +908,11 @@ fn earlier_versions_of_the_ledger_are_lifted() {
             "{pack_use}"
         );
     }
-    let mut version_5 = current;
-    version_5["version"] = json!(5);
+    let mut unknown = current;
+    unknown["version"] = json!(6);
     assert!(matches!(
-        read(&version_5),
-        Err(LedgerError::UnknownVersion { found: 5 })
+        read(&unknown),
+        Err(LedgerError::UnknownVersion { found: 6 })
     ));
 }
 
