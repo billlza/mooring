@@ -18,6 +18,7 @@
 
 pub(crate) mod command;
 pub(crate) mod confirm;
+mod coverage;
 pub(crate) mod curl;
 mod error;
 pub(crate) mod judge;

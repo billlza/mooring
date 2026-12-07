@@ -39,15 +39,32 @@ pub const PAYMENT_PULL_FILE: &str = "payment-pull.json";
 /// file reads as its first `limit` bytes, which the decoder then refuses),
 /// or `None` when there is none (or no `payments/` directory at all).
 pub fn read_payment_ledger(support: &Path, limit: usize) -> Result<Option<Vec<u8>>, StoreError> {
-    let Some(dir) = existing_private_dir(support, PAYMENTS_DIRECTORY, IoOp::ReadPaymentLedger)?
-    else {
+    read_record(support, PAYMENT_LEDGER_FILE, limit, IoOp::ReadPaymentLedger)
+}
+
+const COVERAGE_FILE: &str = "coverage.json";
+
+/// Reads the receipt for the last complete live pull, when one was recorded.
+pub fn read_payment_coverage(support: &Path, limit: usize) -> Result<Option<Vec<u8>>, StoreError> {
+    read_record(support, COVERAGE_FILE, limit, IoOp::ReadPaymentCoverage)
+}
+
+fn read_record(
+    support: &Path,
+    file: &str,
+    limit: usize,
+    op: IoOp,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let Some(dir) = existing_private_dir(support, PAYMENTS_DIRECTORY, op)? else {
         return Ok(None);
     };
-    read_limited(
-        &dir.join(PAYMENT_LEDGER_FILE),
-        limit,
-        IoOp::ReadPaymentLedger,
-    )
+    read_limited(&dir.join(file), limit, op)
+}
+
+/// Writes the complete-page receipt after the daemon has committed its ledger.
+pub fn write_payment_coverage(support: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let dir = private_dir(support, PAYMENTS_DIRECTORY, IoOp::CreatePaymentsDir)?;
+    write_durably(&dir, COVERAGE_FILE, bytes)
 }
 
 /// Replaces the payment ledger with `bytes` (the store's durable write,
