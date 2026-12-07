@@ -166,6 +166,7 @@ mod user_make_up;
 mod user_opening;
 #[cfg(target_os = "macos")]
 mod user_quota;
+#[cfg(target_os = "macos")]
 mod user_revoke;
 #[cfg(target_os = "macos")]
 mod user_spares;

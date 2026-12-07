@@ -9,7 +9,7 @@
 //!   before anything of it is used.
 //! - [`PaymentLedger`]: `payments/ledger.json`, the cursor and every order
 //!   the portal named with what Mooring did about it; a page is applied to
-//!   a copy ([`PaymentLedger::apply`]), which the daemon writes before it
+//!   a copy ([`PaymentLedger::apply_planned`]), which the daemon writes before it
 //!   keeps it, so the cursor and the grants are one write. It also holds
 //!   the make-ups, the time or traffic the operator gives without a
 //!   payment ([`PaymentLedger::make_up`]).
@@ -17,7 +17,11 @@
 //!   that count and of the make-ups, which `policy::effective_policy`
 //!   combines with each user's own record.
 //! - [`PullSettings`]: `payment-pull.json`, where to pull from, whether
-//!   the operator rehearses, and whether the check against Stripe is on.
+//!   the operator rehearses, whether the check against Stripe is on, and
+//!   the plans the Mac knows.
+//! - [`PlanBook`]: the plans on the Mac, which the operator stores from
+//!   the portal's plan file ([`PlanFile`]): while it knows any, a live
+//!   grant at terms none of them sells is held.
 //! - [`Lookup`]: the check against Stripe (contract §5.5), while it is on:
 //!   what to ask Stripe about a grant that [`PaymentLedger::apply_checked`]
 //!   names, and what its answers come to, a [`Verdict`] that the grant is
@@ -41,6 +45,7 @@ mod error;
 mod feed;
 mod ids;
 mod ledger;
+mod plans;
 mod refund;
 mod settings;
 mod stripe;
@@ -59,6 +64,11 @@ pub use ledger::{
     LEDGER_VERSION, LedgerEvent, MAKE_UP_AGREEMENT_SINCE, MAX_LEDGER_BYTES, MadeUp, MakeUpAsk,
     MakeUpGift, MakeUpNumber, MakeUpReason, MakeUpRecord, MakeUpRefusal, OrderRecord,
     PaymentLedger, Pruned, RefundRecord, Settlement, Stop, StopReason, Verdicts,
+};
+pub use plans::{
+    CheckoutOffer, GB, LinkTaken, MAX_FILE_PLANS, MAX_PLAN_FILE_BYTES, MAX_STORED_PLANS, Offer,
+    PLAN_FILE_FORMAT, PLAN_FILE_VERSION, PlanBook, PlanBookError, PlanFile, PlanFileError,
+    PlanVerdict, Sale, Stored, StoredPlan,
 };
 pub use refund::{PackUse, RefundEffect, RefundUsage, RunBegan, TakeBacks, TimeTakenBack};
 pub use settings::{

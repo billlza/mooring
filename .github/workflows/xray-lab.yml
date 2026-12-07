@@ -102,13 +102,12 @@ jobs:
           cargo xtask engines-verify build
           # An artifact keeps no file modes.
           chmod 0755 build/out/linux-amd64/xray
-      - name: The opening of users against the pinned Xray
+      - name: Opening users and rolling back against the pinned Xray
         env:
           MOORING_LAB_XRAY: ${{ github.workspace }}/build/out/linux-amd64/xray
         run: >-
-          cargo test -p mooring-agent --bin mooring-agent --locked --
-          --ignored --exact
-          tests::txn::xray_users::lab::users_opened_through_the_api_are_served_at_once_without_dropping_a_connection
+          cargo test -p mooring-agent --bin mooring-agent --locked
+          tests::txn::xray_users::lab:: -- --ignored --test-threads=1
       - name: The target account under systemd and the rendered firewall
         run: |
           sudo apt-get update -qq

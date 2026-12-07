@@ -11,6 +11,7 @@
 //! make-up as recorded or each refusal in a sentence. The daemon the
 //! command talks to is a stand-in on a Unix socket.
 
+use mooring_daemon_core::payments::PlanBook;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::num::{NonZeroU32, NonZeroU64};
@@ -77,7 +78,13 @@ fn traffic(gigabytes: u64) -> MakeUpAsk {
 fn ledger_of(body: &[u8], rehearsal: bool) -> PaymentLedger {
     let page = FeedPage::decode(body, 0).unwrap();
     PaymentLedger::new()
-        .apply(&page, fixture(|_| {}).users(), at(NOW), rehearsal)
+        .apply_planned(
+            &page,
+            fixture(|_| {}).users(),
+            at(NOW),
+            rehearsal,
+            &PlanBook::default(),
+        )
         .unwrap()
         .ledger
 }
